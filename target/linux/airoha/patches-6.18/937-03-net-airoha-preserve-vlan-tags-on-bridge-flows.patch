@@ -1,0 +1,426 @@
+Subject: [PATCH] net: airoha: preserve a single VLAN tag on bridge flows
+
+Forward single-tagged unicast on VLAN-unaware bridges through native
+AN7581 L2 entries. Parse in-band and metadata tags and check the learned
+tag type, VID and payload EtherType at sampling and binding. Keep FDB
+lookups in VID 0 and defer to matching VLAN upper devices on ingress.
+
+Program the egress VID and TPID and copy each packet's PCP and DEI.
+Preserve DSA steering and use the payload EtherType for CFM and PPPoE.
+The ingress key exposes one VID, so leave stacked tags in software.
+A custom TPID shares the S-tag key bit with 802.1ad. Enable S-tag
+passthrough only when the frame engine uses a standard programmable TPID.
+
+Admit the supported standard TPIDs in the LAN PPE's EtherType denylist.
+Include the hardware ingress VLAN field when reclaiming a pinned slot.
+
+Link: https://github.com/lotusmomo/airoha_sdk/blob/32b5aa356c2406edef8806aaf75451ff0a5286f2/private/hw_nat/foe_fdb_7581_64Byte.h
+OpenAI Codex assisted with implementation and testing.
+
+---
+ drivers/net/ethernet/airoha/airoha_eth.h           |  20 ++--
+ drivers/net/ethernet/airoha/airoha_ppe.c           | 118 +++++++++++++++++----
+ drivers/net/ethernet/airoha/airoha_ppe_switchdev.c |  42 ++++++--
+ drivers/net/ethernet/airoha/airoha_regs.h          |   1 +
+ 4 files changed, 140 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index 3663aba..b5da296 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -882,11 +882,11 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+ 
+-static inline bool airoha_ppe_l2_frame_ok(const struct ethhdr *eh)
+-{
+-	return eth_proto_is_802_3(eh->h_proto) && !eth_type_vlan(eh->h_proto) &&
+-	       is_valid_ether_addr(eh->h_source) && is_valid_ether_addr(eh->h_dest);
+-}
++struct airoha_l2_frame {
++	struct ethhdr eth;	/* h_proto is the encapsulated EtherType */
++	__be16 vlan_proto;
++	u16 vid;
++};
+ 
+ void airoha_ppe_check_eth_skb(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash, u8 sport);
+ int airoha_ppe_l2_start(struct airoha_ppe *ppe);
+@@ -896,14 +896,15 @@ static inline int airoha_ppe_l2_flush(struct airoha_ppe *ppe, const u8 *addr)
+ 	return airoha_ppe_l2_flush_fdb(ppe, 0, addr);
+ }
+ 
+-int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct ethhdr *eh,
++int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct airoha_l2_frame *frame,
+ 		       struct net_device *in, struct net_device *out, u8 sport,
+ 		       int bridge_ifindex, u64 generation);
+ #ifdef CONFIG_NET_AIROHA_SWITCHDEV
+ int airoha_ppe_switchdev_init(struct airoha_ppe *ppe);
+ void airoha_ppe_switchdev_cleanup(struct airoha_ppe *ppe);
+-void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash,
+-			    u8 sport, u64 generation);
++void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb,
++			    const struct airoha_l2_frame *frame, u16 hash, u8 sport,
++			    u64 generation);
+ #else
+ static inline int airoha_ppe_switchdev_init(struct airoha_ppe *ppe)
+ {
+@@ -912,7 +913,8 @@ static inline int airoha_ppe_switchdev_init(struct airoha_ppe *ppe)
+ 
+ static inline void airoha_ppe_switchdev_cleanup(struct airoha_ppe *ppe) {}
+ static inline void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb,
+-					  u16 hash, u8 sport, u64 generation) {}
++					  const struct airoha_l2_frame *frame, u16 hash,
++					  u8 sport, u64 generation) {}
+ #endif
+ 
+ int airoha_ppe_init(struct airoha_eth *eth);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 5cbf7d0..a49a97b 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1253,6 +1253,35 @@ static bool airoha_ppe_l2_macs_match(const struct airoha_foe_l2b *l2b, const str
+ 	       l2b->src_mac_lo == get_unaligned_be16(eh->h_source + 4);
+ }
+ 
++static bool airoha_ppe_l2_read_frame(const struct sk_buff *skb, struct airoha_l2_frame *frame)
++{
++	const struct ethhdr *eh = eth_hdr(skb);
++
++	frame->eth = *eh;
++	frame->vlan_proto = 0;
++	frame->vid = 0;
++	if (skb_vlan_tag_present(skb)) {
++		if (!eth_type_vlan(skb->vlan_proto))
++			return false;
++		frame->vlan_proto = skb->vlan_proto;
++		frame->vid = skb_vlan_tag_get_id(skb);
++	} else if (eth_type_vlan(eh->h_proto)) {
++		struct vlan_hdr buf;
++		const struct vlan_hdr *vh;
++
++		vh = skb_header_pointer(skb, skb_mac_offset(skb) + ETH_HLEN, sizeof(buf), &buf);
++		if (!vh)
++			return false;
++		frame->vlan_proto = eh->h_proto;
++		frame->vid = ntohs(vh->h_vlan_TCI) & VLAN_VID_MASK;
++		frame->eth.h_proto = vh->h_vlan_encapsulated_proto;
++	}
++
++	/* Native L2B exposes a single ingress VID. Leave tag stacks to the bridge. */
++	return !eth_type_vlan(frame->eth.h_proto) && eth_proto_is_802_3(frame->eth.h_proto) &&
++	       is_valid_ether_addr(eh->h_source) && is_valid_ether_addr(eh->h_dest);
++}
++
+ /* Fields of the native L2B key learned by the PPE. */
+ #define AIROHA_L2B_KEY_SPORT		GENMASK(3, 0)
+ #define AIROHA_L2B_KEY_CTAG		BIT(4)
+@@ -1260,14 +1289,40 @@ static bool airoha_ppe_l2_macs_match(const struct airoha_foe_l2b *l2b, const str
+ #define AIROHA_L2B_KEY_TLS		BIT(6)
+ #define AIROHA_L2B_KEY_ETYPE		GENMASK(31, 16)
+ 
++static __be16 airoha_ppe_ext_tpid(struct airoha_eth *eth)
++{
++	u32 cfg = airoha_fe_rr(eth, REG_FE_DMA_GLO_CFG);
++
++	return htons(FIELD_GET(FE_DMA_GLO_EXT_TPID, cfg));
++}
++
++static bool airoha_ppe_l2_vlan_matches(struct airoha_eth *eth, const struct airoha_foe_l2b *l2b,
++				       const struct airoha_l2_frame *frame)
++{
++	u32 tags = l2b->key & (AIROHA_L2B_KEY_CTAG | AIROHA_L2B_KEY_STAG | AIROHA_L2B_KEY_TLS);
++	__be16 ext_tpid;
++
++	if (!frame->vlan_proto)
++		return !tags && !l2b->ingress_vlan;
++
++	ext_tpid = airoha_ppe_ext_tpid(eth);
++	if (frame->eth.h_proto == ext_tpid || (l2b->ingress_vlan & VLAN_VID_MASK) != frame->vid)
++		return false;
++
++	if (frame->vlan_proto == htons(ETH_P_8021Q))
++		return tags == AIROHA_L2B_KEY_CTAG;
++
++	/* 802.1ad and the programmable TPID share a single S-tag key bit. */
++	return eth_type_vlan(ext_tpid) && tags == AIROHA_L2B_KEY_STAG;
++}
++
+ static bool airoha_ppe_switchdev_key_ok(struct airoha_ppe *ppe, u16 hash,
+ 					const struct airoha_foe_entry *entry,
+-					const struct ethhdr *eh, u8 sport)
++					const struct airoha_l2_frame *frame, u8 sport)
+ {
+ 	u32 key_mask = PPE_L2B_CFG_DMAC | PPE_L2B_CFG_SMAC | PPE_L2B_CFG_VID |
+ 		       PPE_L2B_CFG_SPORT | PPE_L2B_CFG_ETYPE | PPE_L2B_CFG_SECOND_VLAN;
+ 	const struct airoha_foe_l2b *l2b = &entry->l2b;
+-	u16 proto = be16_to_cpu(eh->h_proto);
+ 	struct airoha_eth *eth = ppe->eth;
+ 	int nstats;
+ 
+@@ -1287,16 +1342,12 @@ static bool airoha_ppe_switchdev_key_ok(struct airoha_ppe *ppe, u16 hash,
+ 	    (airoha_fe_rr(eth, REG_PPE_L2B_CFG(0)) & key_mask) != key_mask)
+ 		return false;
+ 
+-	if (!airoha_ppe_l2_frame_ok(eh))
+-		return false;
+-
+ 	return !(entry->ib1 & AIROHA_FOE_IB1_BIND_STATIC) &&
+ 	       FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) == PPE_PKT_TYPE_BRIDGE &&
+ 	       FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) == AIROHA_FOE_STATE_UNBIND &&
+-	       !(l2b->key & (AIROHA_L2B_KEY_CTAG | AIROHA_L2B_KEY_STAG | AIROHA_L2B_KEY_TLS)) &&
+-	       !l2b->ingress_vlan &&
+-	       FIELD_GET(AIROHA_L2B_KEY_ETYPE, l2b->key) == proto &&
+-	       airoha_ppe_l2_macs_match(l2b, eh);
++	       airoha_ppe_l2_vlan_matches(eth, l2b, frame) &&
++	       FIELD_GET(AIROHA_L2B_KEY_ETYPE, l2b->key) == ntohs(frame->eth.h_proto) &&
++	       airoha_ppe_l2_macs_match(l2b, &frame->eth);
+ }
+ 
+ /* Bound synchronous switchdev flush time and leave SRAM available for routed flows. */
+@@ -1306,6 +1357,7 @@ struct airoha_l2_slot {
+ 	struct ethhdr eth;
+ 	int bridge_ifindex;
+ 	u32 key;
++	u16 ingress_vlan;
+ };
+ 
+ /* A native bridge slot is pinned while a switchdev binding owns it. Keep
+@@ -1336,7 +1388,8 @@ static void airoha_ppe_l2_reclaim(struct airoha_ppe *ppe)
+ 		 */
+ 		if ((hwe->ib1 & AIROHA_FOE_IB1_BIND_STATIC) &&
+ 		    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) == PPE_PKT_TYPE_BRIDGE &&
+-		    hwe->l2b.key == slot->key && airoha_ppe_l2_macs_match(&hwe->l2b, &slot->eth)) {
++		    hwe->l2b.key == slot->key && hwe->l2b.ingress_vlan == slot->ingress_vlan &&
++		    airoha_ppe_l2_macs_match(&hwe->l2b, &slot->eth)) {
+ 			hwe->ib1 &= ~(AIROHA_FOE_IB1_BIND_STATIC | AIROHA_FOE_IB1_BIND_STATE);
+ 			if (airoha_ppe_foe_commit_sram_entry(ppe, hash))
+ 				goto stop;
+@@ -1402,11 +1455,11 @@ int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, const u8
+ /* Switchdev submits a bridge-authorized forwarding path under RTNL. Check
+  * that the original hardware tuple and FDB generation still describe it.
+  */
+-int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct ethhdr *eh,
++int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct airoha_l2_frame *frame,
+ 		       struct net_device *in, struct net_device *out, u8 sport,
+ 		       int bridge_ifindex, u64 generation)
+ {
+-	struct airoha_flow_data data = { .eth = *eh };
++	struct airoha_flow_data data = { .eth = frame->eth };
+ 	struct airoha_foe_entry tmpl, *hwe;
+ 	struct airoha_gdm_dev *egress;
+ 	struct airoha_l2_slot *owner;
+@@ -1421,6 +1474,12 @@ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct ethhdr *eh
+ 	if (!owner)
+ 		return -ENOMEM;
+ 
++	if (frame->vlan_proto) {
++		data.vlan.num = 1;
++		data.vlan.hdr[0].id = frame->vid;
++		data.vlan.hdr[0].proto = frame->vlan_proto;
++	}
++
+ 	mutex_lock(&flow_offload_mutex);
+ 	err = airoha_ppe_foe_entry_prepare(ppe->eth, &tmpl, out, PPE_PKT_TYPE_BRIDGE,
+ 					   &data, 0, 0, &egress);
+@@ -1442,10 +1501,11 @@ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct ethhdr *eh
+ 	    rhashtable_lookup_fast(&ppe->l2_flows, &tmpl.bridge, airoha_l2_flow_table_params))
+ 		goto unlock;
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+-	if (!hwe || !airoha_ppe_switchdev_key_ok(ppe, hash, hwe, eh, sport))
++	if (!hwe || !airoha_ppe_switchdev_key_ok(ppe, hash, hwe, frame, sport))
+ 		goto unlock;
+ 
+-	owner->eth = *eh;
++	owner->eth = frame->eth;
++	owner->ingress_vlan = hwe->l2b.ingress_vlan;
+ 	owner->bridge_ifindex = bridge_ifindex;
+ 	owner->key = hwe->l2b.key;
+ 	err = xa_insert(&ppe->l2_slots, hash, owner, GFP_ATOMIC);
+@@ -1461,8 +1521,15 @@ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct ethhdr *eh
+ 	hwe->ib1 = (hwe->ib1 & AIROHA_FOE_IB1_BIND_UDP) | (tmpl.ib1 & ~AIROHA_FOE_IB1_BIND_TTL) |
+ 		   AIROHA_FOE_IB1_BIND_STATIC |
+ 		   FIELD_PREP(AIROHA_FOE_IB1_BIND_TIMESTAMP, airoha_ppe_get_timestamp(ppe));
++	if (frame->vlan_proto) {
++		/* VPM selects the outer TPID. Copy PCP and DEI from each input packet. */
++		u32 vpm = frame->vlan_proto == htons(ETH_P_8021Q) ? 1 : 2;
++
++		hwe->ib1 = u32_replace_bits(hwe->ib1, vpm, AIROHA_FOE_IB1_BIND_VPM);
++		hwe->l2b.ib2 |= AIROHA_FOE_IB2_PCP;
++	}
+ 	/* Native L2B carries the original PPPoE session header on egress. */
+-	if (eh->h_proto == htons(ETH_P_PPP_SES))
++	if (frame->eth.h_proto == htons(ETH_P_PPP_SES))
+ 		hwe->ib1 |= AIROHA_FOE_IB1_BIND_PPPOE;
+ 	err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
+ 	if (err) {
+@@ -1695,9 +1762,13 @@ l2_lookup:
+ 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
+ 	else if (IS_ENABLED(CONFIG_NET_AIROHA_SWITCHDEV) && ppe->l2_active &&
+ 		 !ppe->l2_disabled && sport != U8_MAX &&
+-		 ppe->l2_count < AIROHA_L2_MAX_SLOTS &&
+-		 airoha_ppe_switchdev_key_ok(ppe, hash, hwe, eth_hdr(skb), sport))
+-		airoha_switchdev_learn(ppe, skb, hash, sport, ppe->l2_generation);
++		 ppe->l2_count < AIROHA_L2_MAX_SLOTS) {
++		struct airoha_l2_frame frame;
++
++		if (airoha_ppe_l2_read_frame(skb, &frame) &&
++		    airoha_ppe_switchdev_key_ok(ppe, hash, hwe, &frame, sport))
++			airoha_switchdev_learn(ppe, skb, &frame, hash, sport, ppe->l2_generation);
++	}
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -2408,24 +2479,27 @@ error_npu_put:
+ 	return err;
+ }
+ 
+-static void airoha_ppe_l2_allow_ip(struct airoha_eth *eth)
++static void airoha_ppe_l2_allow_ethertypes(struct airoha_eth *eth)
+ {
+ 	unsigned long enabled;
+ 	u32 clear = 0;
++	bool allow_stag;
+ 	int i;
+ 
+ 	if (!(airoha_fe_rr(eth, REG_PPE_L2B_CFG(0)) & PPE_L2B_CFG_ETYPE_DENYLIST))
+ 		return;
+ 
+-	/* Mixed-mode firmware excludes IPv4 and IPv6 from native L2 lookup.
++	/* Admit the supported VLAN TPIDs as well as IP on the LAN engine.
+ 	 * The upper 16 enable bits independently match PPP protocols.
+ 	 */
++	allow_stag = eth_type_vlan(airoha_ppe_ext_tpid(eth));
+ 	enabled = airoha_fe_rr(eth, REG_PPE_L2B_ETYPE_EN(0));
+ 	for_each_set_bit(i, &enabled, PPE_L2B_NUM_ETYPES) {
+ 		u32 pair = airoha_fe_rr(eth, REG_PPE_L2B_ETYPE(0, i));
+ 		u16 proto = pair >> (16 * (i % 2));
+ 
+-		if (proto == ETH_P_IP || proto == ETH_P_IPV6)
++		if (proto == ETH_P_IP || proto == ETH_P_IPV6 || proto == ETH_P_8021Q ||
++		    (proto == ETH_P_8021AD && allow_stag))
+ 			clear |= BIT(i);
+ 	}
+ 	if (clear)
+@@ -2447,7 +2521,7 @@ int airoha_ppe_l2_start(struct airoha_ppe *ppe)
+ 		err = airoha_ppe_offload_setup(eth);
+ 	if (!err) {
+ 		spin_lock_bh(&ppe_lock);
+-		airoha_ppe_l2_allow_ip(eth);
++		airoha_ppe_l2_allow_ethertypes(eth);
+ 		ppe->l2_active = true;
+ 		spin_unlock_bh(&ppe_lock);
+ 	}
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c b/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
+index d4cf517..7c66bd2 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
+@@ -30,7 +30,7 @@ struct airoha_ppe_l2_sample {
+ 	struct airoha_ppe_switchdev *sw;
+ 	struct net_device *rx;
+ 	netdevice_tracker tracker;
+-	struct ethhdr eth;
++	struct airoha_l2_frame frame;
+ 	u64 generation;
+ 	u16 hash;
+ 	u8 sport;
+@@ -213,6 +213,22 @@ static bool airoha_switchdev_policy_ok(struct net_device *br, struct net_device
+ 	       airoha_l2_port_policy_ok(in) && airoha_l2_port_policy_ok(out);
+ }
+ 
++/* The receive path gives a matching VLAN upper the frame before the bridge. */
++static bool airoha_l2_vlan_upper(struct net_device *dev, const struct airoha_l2_frame *frame)
++{
++#if IS_ENABLED(CONFIG_VLAN_8021Q)
++	struct net_device *upper;
++	struct list_head *iter;
++
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		if (is_vlan_dev(upper) && vlan_dev_priv(upper)->vlan_proto == frame->vlan_proto &&
++		    vlan_dev_priv(upper)->vlan_id == frame->vid)
++			return true;
++	}
++#endif
++	return false;
++}
++
+ static void airoha_l2_sample_work(struct work_struct *work)
+ {
+ 	struct airoha_ppe_l2_sample *s = container_of(work, struct airoha_ppe_l2_sample, work);
+@@ -228,23 +244,30 @@ static void airoha_l2_sample_work(struct work_struct *work)
+ 		goto unlock;
+ 	br = airoha_l2_bridge(in);
+ 	if (!br || !airoha_l2_bridge_ok(br) ||
+-	    (s->eth.h_proto == htons(ETH_P_CFM) && br_cfm_enabled(br)))
++	    (s->frame.eth.h_proto == htons(ETH_P_CFM) && br_cfm_enabled(br)))
+ 		goto unlock;
+ 
+ 	rcu_read_lock();
+-	out = br_switchdev_fdb_find_port(br, s->eth.h_dest, 0);
++	if (s->frame.vlan_proto &&
++	    (airoha_l2_vlan_upper(in, &s->frame) ||
++	     (in != s->rx && airoha_l2_vlan_upper(s->rx, &s->frame))))
++		goto unlock_rcu;
++
++	/* A VLAN-unaware bridge learns every packet in FDB VID 0. */
++	out = br_switchdev_fdb_find_port(br, s->frame.eth.h_dest, 0);
+ 	if (out && out != in && airoha_l2_bridge(out) == br &&
+-	    br_switchdev_fdb_find_port(br, s->eth.h_source, 0) == in &&
++	    br_switchdev_fdb_find_port(br, s->frame.eth.h_source, 0) == in &&
+ 	    airoha_l2_path_ok(s, in, out) && airoha_l2_port_ok(in) &&
+ 	    airoha_l2_port_ok(out) && in->mtu <= out->mtu)
+ 		eligible = airoha_switchdev_policy_ok(br, in, out);
++unlock_rcu:
+ 	rcu_read_unlock();
+ 
+ 	/* RTNL pins the netdevices. The PPE checks the generation sampled on RX
+ 	 * under the same lock as invalidation, including asynchronous FDB moves.
+ 	 */
+ 	if (eligible)
+-		airoha_ppe_l2_bind(s->sw->ppe, s->hash, &s->eth, in, out, s->sport,
++		airoha_ppe_l2_bind(s->sw->ppe, s->hash, &s->frame, in, out, s->sport,
+ 				   br->ifindex, s->generation);
+ unlock:
+ 	rtnl_unlock();
+@@ -255,18 +278,17 @@ done:
+ }
+ 
+ void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb,
+-			    u16 hash, u8 sport, u64 generation)
++			    const struct airoha_l2_frame *frame, u16 hash, u8 sport,
++			    u64 generation)
+ {
+ 	struct airoha_ppe_switchdev *sw;
+ 	struct airoha_ppe_l2_sample *s;
+-	const struct ethhdr *eh = eth_hdr(skb);
+ 	int port = -1;
+ 
+ 	rcu_read_lock();
+ 	sw = rcu_dereference(ppe->switchdev);
+ 	if (!sw || !READ_ONCE(sw->ready) || READ_ONCE(sw->stopping) ||
+-	    !net_eq(dev_net(skb->dev), &init_net) || skb_vlan_tag_present(skb) ||
+-	    !airoha_ppe_l2_frame_ok(eh))
++	    !net_eq(dev_net(skb->dev), &init_net))
+ 		goto out;
+ 
+ 	if (netdev_uses_dsa(skb->dev)) {
+@@ -291,7 +313,7 @@ void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb,
+ 	s->sw = sw;
+ 	s->rx = skb->dev;
+ 	netdev_hold(s->rx, &s->tracker, GFP_ATOMIC);
+-	s->eth = *eh;
++	s->frame = *frame;
+ 	s->hash = hash;
+ 	s->sport = sport;
+ 	s->generation = generation;
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index ad6025a..dfbb262 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -31,6 +31,7 @@
+ 	 (_n) == 2 ? GDM2_BASE : GDM1_BASE)
+ 
+ #define REG_FE_DMA_GLO_CFG		0x0000
++#define FE_DMA_GLO_EXT_TPID		GENMASK(31, 16)
+ #define FE_DMA_GLO_L2_SPACE_MASK	GENMASK(7, 4)
+ #define FE_DMA_GLO_PG_SZ_MASK		BIT(3)
+ 
