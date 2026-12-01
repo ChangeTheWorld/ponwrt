@@ -1,0 +1,113 @@
+name: Build AN7581 Series Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - an7581-switchdev-l2-offload
+    paths:
+      - "configs/an7581.config"
+      - "configs/release.config"
+      - "feeds.conf.default"
+      - "package/**"
+      - "target/**"
+      - "include/**"
+      - "scripts/**"
+      - ".github/workflows/build-an7581.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-an7581-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build AN7581 multi-profile firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      TZ: Asia/Shanghai
+      FORCE_UNSAFE_CONFIGURE: 1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev \
+            lld llvm ninja-build patch pkgconf python3 python3-pip python3-ply \
+            python3-pyelftools qemu-utils rsync scons squashfs-tools subversion swig \
+            texinfo unzip wget zlib1g-dev zstd
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-dl-an7581-${{ hashFiles('feeds.conf.default', 'configs/an7581.config', 'configs/release.config') }}
+          restore-keys: |
+            ponwrt-dl-an7581-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure AN7581 profiles
+        run: |
+          cp configs/an7581.config .config
+          # Add the ONU utilities and LuCI applications required by the project.
+          cat >> .config <<'EOF'
+          CONFIG_PACKAGE_airoha-pond=y
+          CONFIG_PACKAGE_airoha-ponctl=y
+          CONFIG_PACKAGE_airoha-pon-debug=y
+          CONFIG_PACKAGE_luci-app-onu=y
+          CONFIG_PACKAGE_luci-app-pon-status=y
+          CONFIG_PACKAGE_luci-app-airoha-npu=y
+          EOF
+          make defconfig
+
+      - name: Download sources and packages
+        run: make download -j"$(nproc)" V=s
+
+      - name: Compile firmware
+        run: make -j2 V=s
+
+      - name: Generate firmware checksums and build manifest
+        run: |
+          TARGET_DIR="bin/targets/airoha/an7581"
+          test -d "$TARGET_DIR"
+          find "$TARGET_DIR" -type f -maxdepth 2 -print
+          (cd "$TARGET_DIR" && find . -type f ! -name sha256sums -print0 | sort -z | xargs -0 sha256sum > sha256sums)
+          {
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Branch: $GITHUB_REF_NAME"
+            echo "Commit: $GITHUB_SHA"
+            echo "Target: Airoha AN7581"
+            echo "Config: configs/an7581.config (multi-profile)"
+            echo "Build date (UTC): $(date -u +'%Y-%m-%d %H:%M:%S')"
+          } > "$TARGET_DIR/build-manifest.txt"
+
+      - name: Upload AN7581 firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PonWrt-AN7581-${{ github.sha }}
+          path: bin/targets/airoha/an7581/
+          if-no-files-found: error
+          retention-days: 14
