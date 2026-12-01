@@ -58,3 +58,19 @@ jobs:
 
       - name: Apply target and kernel patches
         run: make target/linux/prepare V=s -j2
+
+      - name: Collect kernel patch rejects and source on failure
+        if: failure()
+        run: |
+          mkdir -p patch-diagnostics
+          find build_dir -type f \( -name 'airoha_ppe.c' -o -name '*.rej' \) -path '*airoha*' -print -exec cp --parents {} patch-diagnostics/ \; || true
+          find patch-diagnostics -type f -maxdepth 20 -print
+
+      - name: Upload patch diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: an7581-patch-diagnostics
+          path: patch-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
