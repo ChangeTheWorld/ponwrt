@@ -428,10 +428,7 @@ index ad35b3b..5cbf7d0 100644
  static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
  				       struct airoha_flow_table_entry *e)
  {
-@@ -1159,4 +1159,4 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
- 	lockdep_assert_held(&ppe_lock);
- 
- 	hlist_del_init(&e->list);
+@@ -1162,1 +1162,1 @@
 -	if (e->hash != 0xffff) {
 +	if (e->hash != U16_MAX && !airoha_ppe_l2_owned(ppe, e->hash)) {
 @@ -1395,7 +1628,7 @@ commit:
