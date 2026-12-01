@@ -1,0 +1,1162 @@
+Subject: [PATCH] net: airoha: offload known-unicast bridge traffic on AN7581
+
+Use switchdev notifications to bind hardware-learned native L2 entries
+across eligible LAN ports. Resolve the ingress bridge from the receiving
+GDM or DSA user port and look up both endpoints in that bridge's FDB.
+Match the hardware ingress key before binding so separate bridges can
+use the same MAC pair. Scope FDB invalidation to the owning bridge.
+Admit any untagged Ethernet II EtherType that matches the learned key.
+Clear the LAN PPE firmware denylist entries for IPv4 and IPv6 at startup.
+Preserve the PPPoE session indication on egress and leave active bridge
+CFM processing in software.
+
+Discover bridges in the initial network namespace. Check device hooks
+and leave same-switch traffic on the integrated DSA switch. Frames
+switched by the PPE bypass bridge-family netfilter rules.
+
+Pin at most 64 native slots. Record ownership through bind, invalidation
+and retry so that asynchronous work cannot overwrite a TC or NAT entry.
+On an SRAM timeout, quiesce the affected engine's native bridge lookup
+until the retiring slots can be cleared. Report the owned slot count in
+PPE debugfs.
+
+Enable selection on AN7581. AN7583 needs validation of its native
+switch-tag writer before using this path.
+
+OpenAI Codex assisted with implementation and testing.
+
+---
+ drivers/net/ethernet/airoha/Kconfig                |  11 +
+ drivers/net/ethernet/airoha/Makefile               |   1 +
+ drivers/net/ethernet/airoha/airoha_eth.c           |  10 +-
+ drivers/net/ethernet/airoha/airoha_eth.h           |  44 ++
+ drivers/net/ethernet/airoha/airoha_ppe.c           | 330 +++++++++++++-
+ drivers/net/ethernet/airoha/airoha_ppe_debugfs.c   |   2 +
+ drivers/net/ethernet/airoha/airoha_ppe_switchdev.c | 487 +++++++++++++++++++++
+ drivers/net/ethernet/airoha/airoha_regs.h          |  15 +
+ 8 files changed, 889 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kconfig
+index 5c54a07..df2f85a 100644
+--- a/drivers/net/ethernet/airoha/Kconfig
++++ b/drivers/net/ethernet/airoha/Kconfig
+@@ -26,6 +26,17 @@ config NET_AIROHA
+ 	  This driver supports the gigabit ethernet MACs in the
+ 	  Airoha SoC family.
+ 
++config NET_AIROHA_SWITCHDEV
++	bool "Airoha PPE bridge unicast offload"
++	depends on NET_AIROHA && NET_SWITCHDEV && NETFILTER && BRIDGE
++	depends on BRIDGE=y || NET_AIROHA=m
++	select BRIDGE_SWITCHDEV_FWD_CACHE
++	help
++	  Enable switchdev tracking for native AN7581 PPE bridge entries.
++	  Discover each bridge from its ingress port in the initial network
++	  namespace.
++	  Frames switched by the PPE bypass bridge-family netfilter rules.
++
+ config NET_AIROHA_FLOW_STATS
+ 	default y
+ 	bool "Airoha flow stats"
+diff --git a/drivers/net/ethernet/airoha/Makefile b/drivers/net/ethernet/airoha/Makefile
+index 9446805..ed423b8 100644
+--- a/drivers/net/ethernet/airoha/Makefile
++++ b/drivers/net/ethernet/airoha/Makefile
+@@ -5,5 +5,6 @@
+ 
+ obj-$(CONFIG_NET_AIROHA) += airoha-eth.o
+ airoha-eth-y := airoha_eth.o airoha_ppe.o
++airoha-eth-$(CONFIG_NET_AIROHA_SWITCHDEV) += airoha_ppe_switchdev.o
+ airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
+ obj-$(CONFIG_NET_AIROHA_NPU) += airoha_npu.o
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 03513fc..13045da 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1110,8 +1110,8 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+ 		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+-					     false);
++			airoha_ppe_check_eth_skb(eth->ppe, q->skb, hash,
++						 FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1));
+ 
+ 		done++;
+ 		if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
+@@ -4003,6 +4003,8 @@ static int airoha_enable_qos_for_gdm34(struct net_device *netdev,
+ 		airoha_disable_qos_for_gdm34(netdev_from_priv(wan_dev));
+ 	}
+ 
++	if (READ_ONCE(eth->ppe->l2_active))
++		airoha_ppe_l2_flush(eth->ppe, NULL);
+ 	set_bit(AIROHA_DEV_F_WAN, &dev->flags);
+ 	airoha_dev_set_qdma(dev);
+ 	err = airoha_enable_gdm2_loopback(dev);
+@@ -4747,6 +4749,8 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
+ 	}
+ 
+ 	set_bit(DEV_STATE_REGISTERED, &eth->state);
++	if (airoha_ppe_switchdev_init(eth->ppe))
++		dev_warn(eth->dev, "PPE switchdev bridge offload unavailable\n");
+ 
+ 	return 0;
+ }
+@@ -4890,6 +4894,8 @@ static void airoha_remove(struct platform_device *pdev)
+ 	struct airoha_eth *eth = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	airoha_ppe_switchdev_cleanup(eth->ppe);
++
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
+ 		airoha_qdma_stop_napi(&eth->qdma[i]);
+ 		airoha_qdma_tx_cleanup(&eth->qdma[i]);
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index d8be9bf..3663aba 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -10,11 +10,13 @@
+ #include <linux/airoha-eth.h>
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
++#include <linux/xarray.h>
+ #include <net/dsa.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+@@ -742,6 +744,14 @@ struct airoha_ppe {
+ 	u16 *nat66_slots;
+ 	struct delayed_work nat66_reclaim;
+ 
++	struct airoha_ppe_switchdev __rcu *switchdev;
++	struct xarray l2_slots;
++	struct delayed_work l2_reclaim;
++	u64 l2_generation;
++	u8 l2_count;
++	bool l2_disabled;
++	bool l2_active;
++
+ 	struct airoha_foe_stats *foe_stats;
+ 	dma_addr_t foe_stats_dma;
+ 
+@@ -871,6 +881,40 @@ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
++
++static inline bool airoha_ppe_l2_frame_ok(const struct ethhdr *eh)
++{
++	return eth_proto_is_802_3(eh->h_proto) && !eth_type_vlan(eh->h_proto) &&
++	       is_valid_ether_addr(eh->h_source) && is_valid_ether_addr(eh->h_dest);
++}
++
++void airoha_ppe_check_eth_skb(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash, u8 sport);
++int airoha_ppe_l2_start(struct airoha_ppe *ppe);
++int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, const u8 *addr);
++static inline int airoha_ppe_l2_flush(struct airoha_ppe *ppe, const u8 *addr)
++{
++	return airoha_ppe_l2_flush_fdb(ppe, 0, addr);
++}
++
++int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct ethhdr *eh,
++		       struct net_device *in, struct net_device *out, u8 sport,
++		       int bridge_ifindex, u64 generation);
++#ifdef CONFIG_NET_AIROHA_SWITCHDEV
++int airoha_ppe_switchdev_init(struct airoha_ppe *ppe);
++void airoha_ppe_switchdev_cleanup(struct airoha_ppe *ppe);
++void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash,
++			    u8 sport, u64 generation);
++#else
++static inline int airoha_ppe_switchdev_init(struct airoha_ppe *ppe)
++{
++	return 0;
++}
++
++static inline void airoha_ppe_switchdev_cleanup(struct airoha_ppe *ppe) {}
++static inline void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb,
++					  u16 hash, u8 sport, u64 generation) {}
++#endif
++
+ int airoha_ppe_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index ad35b3b..5cbf7d0 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1245,6 +1245,238 @@ static void airoha_ppe_nat66_bind(struct airoha_ppe *ppe, struct airoha_flow_tab
+ 	memset(&peer->stats, 0, sizeof(peer->stats));
+ }
+ 
++static bool airoha_ppe_l2_macs_match(const struct airoha_foe_l2b *l2b, const struct ethhdr *eh)
++{
++	return l2b->dest_mac_hi == get_unaligned_be32(eh->h_dest) &&
++	       l2b->dest_mac_lo == get_unaligned_be16(eh->h_dest + 4) &&
++	       l2b->src_mac_hi == get_unaligned_be32(eh->h_source) &&
++	       l2b->src_mac_lo == get_unaligned_be16(eh->h_source + 4);
++}
++
++/* Fields of the native L2B key learned by the PPE. */
++#define AIROHA_L2B_KEY_SPORT		GENMASK(3, 0)
++#define AIROHA_L2B_KEY_CTAG		BIT(4)
++#define AIROHA_L2B_KEY_STAG		BIT(5)
++#define AIROHA_L2B_KEY_TLS		BIT(6)
++#define AIROHA_L2B_KEY_ETYPE		GENMASK(31, 16)
++
++static bool airoha_ppe_switchdev_key_ok(struct airoha_ppe *ppe, u16 hash,
++					const struct airoha_foe_entry *entry,
++					const struct ethhdr *eh, u8 sport)
++{
++	u32 key_mask = PPE_L2B_CFG_DMAC | PPE_L2B_CFG_SMAC | PPE_L2B_CFG_VID |
++		       PPE_L2B_CFG_SPORT | PPE_L2B_CFG_ETYPE | PPE_L2B_CFG_SECOND_VLAN;
++	const struct airoha_foe_l2b *l2b = &entry->l2b;
++	u16 proto = be16_to_cpu(eh->h_proto);
++	struct airoha_eth *eth = ppe->eth;
++	int nstats;
++
++	/* LAN GDMs feed PPE1. Only extended LAN source ports convey an
++	 * unambiguous UNI index. Check it against the hardware-learned key.
++	 */
++	if (!airoha_is_7581(eth) || hash >= PPE_SRAM_NUM_ENTRIES ||
++	    sport < 0x10 || sport > HSGMII_LAN_7581_USB_SRCPORT || sport == 0x15 ||
++	    FIELD_GET(AIROHA_L2B_KEY_SPORT, l2b->key) != (sport & 0xf))
++		return false;
++
++	nstats = airoha_ppe_get_num_stats_entries(ppe);
++	if (nstats > 0 && hash >= PPE_SRAM_NUM_ENTRIES - nstats)
++		return false;
++
++	if (!(airoha_fe_rr(eth, REG_PPE_PPE_FLOW_CFG(0)) & PPE_FLOW_CFG_L2_BRIDGE_MASK) ||
++	    (airoha_fe_rr(eth, REG_PPE_L2B_CFG(0)) & key_mask) != key_mask)
++		return false;
++
++	if (!airoha_ppe_l2_frame_ok(eh))
++		return false;
++
++	return !(entry->ib1 & AIROHA_FOE_IB1_BIND_STATIC) &&
++	       FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) == PPE_PKT_TYPE_BRIDGE &&
++	       FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) == AIROHA_FOE_STATE_UNBIND &&
++	       !(l2b->key & (AIROHA_L2B_KEY_CTAG | AIROHA_L2B_KEY_STAG | AIROHA_L2B_KEY_TLS)) &&
++	       !l2b->ingress_vlan &&
++	       FIELD_GET(AIROHA_L2B_KEY_ETYPE, l2b->key) == proto &&
++	       airoha_ppe_l2_macs_match(l2b, eh);
++}
++
++/* Bound synchronous switchdev flush time and leave SRAM available for routed flows. */
++#define AIROHA_L2_MAX_SLOTS 64
++
++struct airoha_l2_slot {
++	struct ethhdr eth;
++	int bridge_ifindex;
++	u32 key;
++};
++
++/* A native bridge slot is pinned while a switchdev binding owns it. Keep
++ * this index separate from TC cookies and the two-slot NAT66 reservations.
++ */
++static bool airoha_ppe_l2_owned(struct airoha_ppe *ppe, u32 hash)
++{
++	return IS_ENABLED(CONFIG_NET_AIROHA_SWITCHDEV) &&
++	       !xa_empty(&ppe->l2_slots) && xa_load(&ppe->l2_slots, hash);
++}
++
++static void airoha_ppe_l2_reclaim(struct airoha_ppe *ppe)
++{
++	struct airoha_eth *eth = ppe->eth;
++	struct airoha_foe_entry *hwe;
++	unsigned long hash;
++	struct airoha_l2_slot *slot;
++
++	lockdep_assert_held(&ppe_lock);
++
++	xa_for_each_marked(&ppe->l2_slots, hash, slot, XA_MARK_0) {
++		hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++		if (!hwe)
++			goto stop;
++
++		/* A failed bind may have left the entry UNBIND. No other
++		 * software writer can take a slot until its owner is removed.
++		 */
++		if ((hwe->ib1 & AIROHA_FOE_IB1_BIND_STATIC) &&
++		    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) == PPE_PKT_TYPE_BRIDGE &&
++		    hwe->l2b.key == slot->key && airoha_ppe_l2_macs_match(&hwe->l2b, &slot->eth)) {
++			hwe->ib1 &= ~(AIROHA_FOE_IB1_BIND_STATIC | AIROHA_FOE_IB1_BIND_STATE);
++			if (airoha_ppe_foe_commit_sram_entry(ppe, hash))
++				goto stop;
++		}
++
++		xa_erase(&ppe->l2_slots, hash);
++		ppe->l2_count--;
++		kfree(slot);
++	}
++
++	if (ppe->l2_disabled) {
++		airoha_fe_set(eth, REG_PPE_PPE_FLOW_CFG(0), PPE_FLOW_CFG_L2_BRIDGE_MASK);
++		ppe->l2_disabled = false;
++	}
++	return;
++
++stop:
++	/* A timed-out write can still have landed. Disable native lookup
++	 * on the LAN engine before returning to the bridge. Restore it after
++	 * every retiring slot has cleared. The other engine maintains its own
++	 * lookup state.
++	 */
++	if (airoha_fe_rr(eth, REG_PPE_PPE_FLOW_CFG(0)) & PPE_FLOW_CFG_L2_BRIDGE_MASK) {
++		ppe->l2_disabled = true;
++		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(0), PPE_FLOW_CFG_L2_BRIDGE_MASK);
++		airoha_fe_rr(eth, REG_PPE_PPE_FLOW_CFG(0));
++	}
++	mod_delayed_work(system_wq, &ppe->l2_reclaim, msecs_to_jiffies(100));
++}
++
++static void airoha_ppe_l2_reclaim_work(struct work_struct *work)
++{
++	struct airoha_ppe *ppe = container_of(to_delayed_work(work), struct airoha_ppe,
++					      l2_reclaim);
++
++	spin_lock_bh(&ppe_lock);
++	airoha_ppe_l2_reclaim(ppe);
++	spin_unlock_bh(&ppe_lock);
++}
++
++int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, const u8 *addr)
++{
++	unsigned long hash;
++	struct airoha_l2_slot *slot;
++	int err;
++
++	spin_lock_bh(&ppe_lock);
++	ppe->l2_generation++;
++	xa_for_each(&ppe->l2_slots, hash, slot) {
++		if (bridge_ifindex && slot->bridge_ifindex != bridge_ifindex)
++			continue;
++		if (!addr || ether_addr_equal_unaligned(addr, slot->eth.h_source) ||
++		    ether_addr_equal_unaligned(addr, slot->eth.h_dest))
++			xa_set_mark(&ppe->l2_slots, hash, XA_MARK_0);
++	}
++	airoha_ppe_l2_reclaim(ppe);
++	err = xa_marked(&ppe->l2_slots, XA_MARK_0) ? -ETIMEDOUT : 0;
++	spin_unlock_bh(&ppe_lock);
++
++	return err;
++}
++
++/* Switchdev submits a bridge-authorized forwarding path under RTNL. Check
++ * that the original hardware tuple and FDB generation still describe it.
++ */
++int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct ethhdr *eh,
++		       struct net_device *in, struct net_device *out, u8 sport,
++		       int bridge_ifindex, u64 generation)
++{
++	struct airoha_flow_data data = { .eth = *eh };
++	struct airoha_foe_entry tmpl, *hwe;
++	struct airoha_gdm_dev *egress;
++	struct airoha_l2_slot *owner;
++	int err;
++
++	ASSERT_RTNL();
++	if (!airoha_is_7581(ppe->eth) || in == out || hash >= PPE_SRAM_NUM_ENTRIES ||
++	    bridge_ifindex <= 0)
++		return -EOPNOTSUPP;
++
++	owner = kmalloc_obj(*owner);
++	if (!owner)
++		return -ENOMEM;
++
++	mutex_lock(&flow_offload_mutex);
++	err = airoha_ppe_foe_entry_prepare(ppe->eth, &tmpl, out, PPE_PKT_TYPE_BRIDGE,
++					   &data, 0, 0, &egress);
++	if (err)
++		goto out_free;
++	if (!egress || !airoha_is_lan_gdm_dev(egress) ||
++	    test_bit(AIROHA_DEV_F_PON, &egress->flags)) {
++		err = -EOPNOTSUPP;
++		goto out_free;
++	}
++
++	spin_lock_bh(&ppe_lock);
++	err = -ENOSPC;
++	if (ppe->l2_count >= AIROHA_L2_MAX_SLOTS)
++		goto unlock;
++	err = -EAGAIN;
++	if (generation != ppe->l2_generation || !ppe->l2_active || ppe->l2_disabled ||
++	    airoha_ppe_nat66_reserved(ppe, hash) ||
++	    rhashtable_lookup_fast(&ppe->l2_flows, &tmpl.bridge, airoha_l2_flow_table_params))
++		goto unlock;
++	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++	if (!hwe || !airoha_ppe_switchdev_key_ok(ppe, hash, hwe, eh, sport))
++		goto unlock;
++
++	owner->eth = *eh;
++	owner->bridge_ifindex = bridge_ifindex;
++	owner->key = hwe->l2b.key;
++	err = xa_insert(&ppe->l2_slots, hash, owner, GFP_ATOMIC);
++	if (err)
++		goto unlock;
++	owner = NULL;
++	ppe->l2_count++;
++	hwe->l2b.data = tmpl.bridge.data;
++	hwe->l2b.ib2 = tmpl.bridge.ib2;
++	hwe->l2b.vlan1 = tmpl.bridge.l2.common.vlan1;
++	hwe->l2b.vlan2 = tmpl.bridge.l2.common.vlan2;
++	hwe->l2b.etype = tmpl.bridge.l2.common.etype;
++	hwe->ib1 = (hwe->ib1 & AIROHA_FOE_IB1_BIND_UDP) | (tmpl.ib1 & ~AIROHA_FOE_IB1_BIND_TTL) |
++		   AIROHA_FOE_IB1_BIND_STATIC |
++		   FIELD_PREP(AIROHA_FOE_IB1_BIND_TIMESTAMP, airoha_ppe_get_timestamp(ppe));
++	/* Native L2B carries the original PPPoE session header on egress. */
++	if (eh->h_proto == htons(ETH_P_PPP_SES))
++		hwe->ib1 |= AIROHA_FOE_IB1_BIND_PPPOE;
++	err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
++	if (err) {
++		xa_set_mark(&ppe->l2_slots, hash, XA_MARK_0);
++		airoha_ppe_l2_reclaim(ppe);
++	}
++unlock:
++	spin_unlock_bh(&ppe_lock);
++out_free:
++	mutex_unlock(&flow_offload_mutex);
++	kfree(owner);
++	return err;
++}
++
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 				       struct airoha_flow_table_entry *e)
+ {
+@@ -1257,7 +1489,8 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 			e->nat66_peer->nat66_peer = NULL;
+ 		e->nat66_peer = NULL;
+ 	}
+-	if (e->hash != 0xffff && !airoha_ppe_nat66_reserved(ppe, e->hash)) {
++	if (e->hash != U16_MAX && !airoha_ppe_nat66_reserved(ppe, e->hash) &&
++	    !airoha_ppe_l2_owned(ppe, e->hash)) {
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					  AIROHA_FOE_STATE_INVALID);
+@@ -1395,7 +1628,7 @@ commit:
+ 
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+-					u32 hash, bool rx_wlan)
++					u32 hash, bool rx_wlan, u8 sport)
+ {
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_bridge br = {};
+@@ -1406,7 +1639,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+-	if (airoha_ppe_nat66_reserved(ppe, hash))
++	if (airoha_ppe_nat66_reserved(ppe, hash) || airoha_ppe_l2_owned(ppe, hash))
+ 		goto unlock;
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe)
+@@ -1460,6 +1693,11 @@ l2_lookup:
+ 				   airoha_l2_flow_table_params);
+ 	if (e)
+ 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
++	else if (IS_ENABLED(CONFIG_NET_AIROHA_SWITCHDEV) && ppe->l2_active &&
++		 !ppe->l2_disabled && sport != U8_MAX &&
++		 ppe->l2_count < AIROHA_L2_MAX_SLOTS &&
++		 airoha_ppe_switchdev_key_ok(ppe, hash, hwe, eth_hdr(skb), sport))
++		airoha_switchdev_learn(ppe, skb, hash, sport, ppe->l2_generation);
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -1552,7 +1790,8 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
+ 		u32 ib1, state;
+ 		int idle;
+ 
+-		if (airoha_ppe_nat66_reserved(ppe, iter->hash)) {
++		if (airoha_ppe_nat66_reserved(ppe, iter->hash) ||
++		    airoha_ppe_l2_owned(ppe, iter->hash)) {
+ 			iter->hash = U16_MAX;
+ 			airoha_ppe_foe_remove_flow(ppe, iter);
+ 			continue;
+@@ -1594,7 +1833,8 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+ 
+ 	if (e->hash == 0xffff)
+ 		return;
+-	if (!e->nat66_peer_cookie && airoha_ppe_nat66_reserved(ppe, e->hash)) {
++	if (!e->nat66_peer_cookie &&
++	    (airoha_ppe_nat66_reserved(ppe, e->hash) || airoha_ppe_l2_owned(ppe, e->hash))) {
+ 		e->hash = U16_MAX;
+ 		return;
+ 	}
+@@ -1954,6 +2194,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	if (err < 0)
+ 		goto remove_foe_entry;
+ 
++	if (offload_type == PPE_PKT_TYPE_BRIDGE && READ_ONCE(eth->ppe->l2_active))
++		airoha_ppe_l2_flush(eth->ppe, data.eth.h_source);
+ 	return 0;
+ 
+ remove_foe_entry:
+@@ -2166,6 +2408,54 @@ error_npu_put:
+ 	return err;
+ }
+ 
++static void airoha_ppe_l2_allow_ip(struct airoha_eth *eth)
++{
++	unsigned long enabled;
++	u32 clear = 0;
++	int i;
++
++	if (!(airoha_fe_rr(eth, REG_PPE_L2B_CFG(0)) & PPE_L2B_CFG_ETYPE_DENYLIST))
++		return;
++
++	/* Mixed-mode firmware excludes IPv4 and IPv6 from native L2 lookup.
++	 * The upper 16 enable bits independently match PPP protocols.
++	 */
++	enabled = airoha_fe_rr(eth, REG_PPE_L2B_ETYPE_EN(0));
++	for_each_set_bit(i, &enabled, PPE_L2B_NUM_ETYPES) {
++		u32 pair = airoha_fe_rr(eth, REG_PPE_L2B_ETYPE(0, i));
++		u16 proto = pair >> (16 * (i % 2));
++
++		if (proto == ETH_P_IP || proto == ETH_P_IPV6)
++			clear |= BIT(i);
++	}
++	if (clear)
++		airoha_fe_clear(eth, REG_PPE_L2B_ETYPE_EN(0), clear);
++}
++
++int airoha_ppe_l2_start(struct airoha_ppe *ppe)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int err = 0;
++
++	if (!airoha_is_7581(eth))
++		return -EOPNOTSUPP;
++	if (!test_bit(DEV_STATE_REGISTERED, &eth->state))
++		return -EBUSY;
++
++	mutex_lock(&flow_offload_mutex);
++	if (!eth->npu)
++		err = airoha_ppe_offload_setup(eth);
++	if (!err) {
++		spin_lock_bh(&ppe_lock);
++		airoha_ppe_l2_allow_ip(eth);
++		ppe->l2_active = true;
++		spin_unlock_bh(&ppe_lock);
++	}
++	mutex_unlock(&flow_offload_mutex);
++
++	return err;
++}
++
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
+ {
+ 	struct airoha_ppe *ppe = dev->priv;
+@@ -2191,10 +2481,9 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
+ 	return err;
+ }
+ 
+-void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, bool rx_wlan)
++static void airoha_ppe_check(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash,
++			     bool rx_wlan, u8 sport)
+ {
+-	struct airoha_ppe *ppe = dev->priv;
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+ 	u16 now, diff;
+ 
+@@ -2207,7 +2496,17 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
++	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, sport);
++}
++
++void airoha_ppe_check_eth_skb(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash, u8 sport)
++{
++	airoha_ppe_check(ppe, skb, hash, false, sport);
++}
++
++void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb, u16 hash, bool rx_wlan)
++{
++	airoha_ppe_check(dev->priv, skb, hash, rx_wlan, U8_MAX);
+ }
+ 
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+@@ -2299,6 +2598,8 @@ int airoha_ppe_init(struct airoha_eth *eth)
+ 	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
+ 	ppe->dev.priv = ppe;
+ 	ppe->eth = eth;
++	xa_init(&ppe->l2_slots);
++	INIT_DELAYED_WORK(&ppe->l2_reclaim, airoha_ppe_l2_reclaim_work);
+ 	eth->ppe = ppe;
+ 
+ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
+@@ -2367,9 +2668,17 @@ error_flow_table_destroy:
+ 
+ void airoha_ppe_deinit(struct airoha_eth *eth)
+ {
++	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_npu *npu;
++	unsigned long hash;
++	struct airoha_l2_slot *slot;
+ 
+ 	mutex_lock(&flow_offload_mutex);
++	spin_lock_bh(&ppe_lock);
++	ppe->l2_active = false;
++	spin_unlock_bh(&ppe_lock);
++	disable_delayed_work_sync(&ppe->l2_reclaim);
++	airoha_ppe_l2_flush(ppe, NULL);
+ 	if (eth->ppe->nat66_slots)
+ 		disable_delayed_work_sync(&eth->ppe->nat66_reclaim);
+ 
+@@ -2383,6 +2692,9 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
+ 
+ 	mutex_unlock(&flow_offload_mutex);
+ 
++	xa_for_each(&ppe->l2_slots, hash, slot)
++		kfree(slot);
++	xa_destroy(&ppe->l2_slots);
+ 	rhashtable_destroy(&eth->ppe->l2_flows);
+ 	rhashtable_destroy(&eth->flow_table);
+ 	debugfs_remove(eth->ppe->debugfs_dir);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index e22adf0..bfc6920 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -216,6 +216,8 @@ static int airoha_ppe_debugfs_config_show(struct seq_file *m, void *private)
+ 		   !!rcu_access_pointer(eth->npu));
+ 	seq_printf(m, "gdm2_fwd_cfg: %08x\n",
+ 		   airoha_fe_rr(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX)));
++	if (IS_ENABLED(CONFIG_NET_AIROHA_SWITCHDEV))
++		seq_printf(m, "switchdev_l2_slots: %u\n", READ_ONCE(ppe->l2_count));
+ 	seq_printf(m, "fe_wan_port: %08x\n",
+ 		   airoha_fe_rr(eth, REG_FE_WAN_PORT));
+ 	seq_printf(m, "fe_vip_port_en: %08x\n",
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c b/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
+new file mode 100644
+index 0000000..d4cf517
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
+@@ -0,0 +1,487 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/etherdevice.h>
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
++#include <linux/netfilter.h>
++#include <linux/of.h>
++#include <linux/rtnetlink.h>
++#include <net/dsa.h>
++#include <net/dst_metadata.h>
++#include <net/switchdev.h>
++
++#include "airoha_eth.h"
++
++#define AIROHA_L2_MAX_PENDING	32
++
++struct airoha_ppe_switchdev {
++	struct airoha_ppe *ppe;
++	struct notifier_block fdb_nb;
++	struct notifier_block port_nb;
++	struct notifier_block netdev_nb;
++	struct workqueue_struct *wq;
++	struct delayed_work start_work;
++	atomic_t pending;
++	bool ready;
++	bool stopping;
++};
++
++struct airoha_ppe_l2_sample {
++	struct work_struct work;
++	struct airoha_ppe_switchdev *sw;
++	struct net_device *rx;
++	netdevice_tracker tracker;
++	struct ethhdr eth;
++	u64 generation;
++	u16 hash;
++	u8 sport;
++	int dsa_port;
++};
++
++static bool airoha_l2_port_ok(struct net_device *dev)
++{
++	unsigned long unsupported = BR_PORT_LOCKED | BR_PORT_MAB | BR_ISOLATED |
++				    BR_VLAN_TUNNEL | BR_MRP_AWARE;
++
++	return netif_running(dev) && netif_carrier_ok(dev) &&
++	       br_port_get_stp_state(dev) == BR_STATE_FORWARDING &&
++	       !br_port_flag_is_set(dev, unsupported);
++}
++
++static bool airoha_l2_bridge_ok(struct net_device *br)
++{
++	struct net_device *lower;
++	struct list_head *iter;
++
++	if (!netif_running(br) || br->flags & IFF_PROMISC ||
++	    br_vlan_enabled(br) || br_mst_enabled(br))
++		return false;
++
++	/* ARP and IPv6 neighbour discovery may be answered on another port. */
++	netdev_for_each_lower_dev(br, lower, iter)
++		if (br_port_flag_is_set(lower, BR_PROXYARP | BR_PROXYARP_WIFI |
++					      BR_NEIGH_SUPPRESS | BR_NEIGH_VLAN_SUPPRESS))
++			return false;
++
++	return true;
++}
++
++static struct net_device *airoha_l2_bridge(struct net_device *in)
++{
++	struct net_device *br = netdev_master_upper_dev_get(in);
++
++	if (!br || !netif_is_bridge_master(br) || !net_eq(dev_net(br), &init_net) ||
++	    !net_eq(dev_net(in), &init_net))
++		return NULL;
++
++	return br;
++}
++
++static struct net_device *airoha_l2_ingress(const struct airoha_ppe_l2_sample *s)
++{
++	if (s->dsa_port < 0)
++		return s->rx;
++
++#if IS_REACHABLE(CONFIG_NET_DSA)
++	if (netdev_uses_dsa(s->rx)) {
++		struct dsa_port *dp = dsa_to_port(s->rx->dsa_ptr->ds, s->dsa_port);
++
++		if (dp && dsa_port_is_user(dp) && dsa_port_to_conduit(dp) == s->rx)
++			return dp->user;
++	}
++#endif
++	return NULL;
++}
++
++struct airoha_l2_endpoint {
++	struct airoha_gdm_dev *gdm;
++	int dsa_port;
++	int sport;
++};
++
++static bool airoha_l2_resolve(struct airoha_eth *eth, struct net_device *dev,
++			      struct airoha_l2_endpoint *path)
++{
++	struct airoha_gdm_dev *gdm;
++	int port = -1;
++#if IS_REACHABLE(CONFIG_NET_DSA)
++	struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++	if (!IS_ERR(dp)) {
++		/* GDM1's MTK steering tag addresses user ports 0 through 4 on
++		 * the integrated switch. A cascaded switch needs another tag.
++		 */
++		if (dp->cpu_port_in_lag || dp->ds->index || dp->index > 4 ||
++		    dp->ds->dst->tag_ops->proto != DSA_TAG_PROTO_MTK ||
++		    !of_device_is_compatible(dp->ds->dev->of_node, "airoha,en7581-switch"))
++			return false;
++		dev = dsa_port_to_conduit(dp);
++		if (!net_eq(dev_net(dev), &init_net))
++			return false;
++		port = dp->index;
++	}
++#endif
++	gdm = netdev_priv(dev);
++	if (!airoha_is_valid_gdm_dev(eth, gdm) || !airoha_is_lan_gdm_dev(gdm) ||
++	    test_bit(AIROHA_DEV_F_PON, &gdm->flags))
++		return false;
++
++	path->gdm = gdm;
++	path->dsa_port = port;
++	if (port >= 0) {
++		if (gdm->port->id != AIROHA_GDM1_IDX || !netdev_uses_dsa(dev))
++			return false;
++		path->sport = 0x10 + port;
++	} else {
++		if (netdev_uses_dsa(dev))
++			return false;
++		path->sport = eth->soc->ops.get_sport(gdm->port, gdm->nbq);
++	}
++
++	return path->sport >= 0;
++}
++
++static bool airoha_l2_path_ok(struct airoha_ppe_l2_sample *s, struct net_device *in,
++			      struct net_device *out)
++{
++	struct airoha_eth *eth = s->sw->ppe->eth;
++	struct airoha_l2_endpoint from, to;
++
++	if (!airoha_l2_resolve(eth, in, &from) || !airoha_l2_resolve(eth, out, &to))
++		return false;
++
++	/* Leave same-switch traffic and aliases of the same GDM to their owner. */
++	return from.gdm->port != to.gdm->port && netdev_from_priv(from.gdm) == s->rx &&
++	       from.sport == s->sport && from.dsa_port == s->dsa_port;
++}
++
++#ifdef CONFIG_NETFILTER_INGRESS
++/* The nftables routed flowtable may share the ingress hook with this cache. */
++static bool airoha_l2_hooks_allow(const struct nf_hook_entries *hooks)
++{
++	struct nf_hook_ops **ops;
++	unsigned int i;
++
++	if (!hooks)
++		return true;
++
++	ops = nf_hook_entries_get_hook_ops(hooks);
++	for (i = 0; i < hooks->num_hook_entries; i++) {
++		const struct nf_hook_ops *op = READ_ONCE(ops[i]);
++
++		if (op->hook_ops_type != NF_HOOK_OP_NFT_FT)
++			return false;
++	}
++
++	return true;
++}
++
++#endif
++
++static bool airoha_l2_dev_policy_ok(struct net_device *dev)
++{
++#ifdef CONFIG_NETFILTER_INGRESS
++	if (!airoha_l2_hooks_allow(rcu_dereference(dev->nf_hooks_ingress)))
++		return false;
++#endif
++#ifdef CONFIG_NETFILTER_EGRESS
++	if (rcu_access_pointer(dev->nf_hooks_egress))
++		return false;
++#endif
++#ifdef CONFIG_NET_XGRESS
++	if (rcu_access_pointer(dev->tcx_ingress) || rcu_access_pointer(dev->tcx_egress))
++		return false;
++#endif
++	return !dev_xdp_prog_count(dev);
++}
++
++static bool airoha_l2_port_policy_ok(struct net_device *dev)
++{
++#if IS_REACHABLE(CONFIG_NET_DSA)
++	struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++	if (!IS_ERR(dp) && !airoha_l2_dev_policy_ok(dsa_port_to_conduit(dp)))
++		return false;
++#endif
++	return airoha_l2_dev_policy_ok(dev);
++}
++
++static bool airoha_switchdev_policy_ok(struct net_device *br, struct net_device *in,
++				       struct net_device *out)
++{
++	/* Native switching bypasses bridge-family hooks. Device hooks still apply. */
++	return airoha_l2_dev_policy_ok(br) &&
++	       airoha_l2_port_policy_ok(in) && airoha_l2_port_policy_ok(out);
++}
++
++static void airoha_l2_sample_work(struct work_struct *work)
++{
++	struct airoha_ppe_l2_sample *s = container_of(work, struct airoha_ppe_l2_sample, work);
++	struct net_device *br, *in, *out;
++	bool eligible = false;
++
++	/* A sample is only a hint. Another packet can retry after a topology change. */
++	if (READ_ONCE(s->sw->stopping) || !rtnl_trylock())
++		goto done;
++
++	in = airoha_l2_ingress(s);
++	if (!in)
++		goto unlock;
++	br = airoha_l2_bridge(in);
++	if (!br || !airoha_l2_bridge_ok(br) ||
++	    (s->eth.h_proto == htons(ETH_P_CFM) && br_cfm_enabled(br)))
++		goto unlock;
++
++	rcu_read_lock();
++	out = br_switchdev_fdb_find_port(br, s->eth.h_dest, 0);
++	if (out && out != in && airoha_l2_bridge(out) == br &&
++	    br_switchdev_fdb_find_port(br, s->eth.h_source, 0) == in &&
++	    airoha_l2_path_ok(s, in, out) && airoha_l2_port_ok(in) &&
++	    airoha_l2_port_ok(out) && in->mtu <= out->mtu)
++		eligible = airoha_switchdev_policy_ok(br, in, out);
++	rcu_read_unlock();
++
++	/* RTNL pins the netdevices. The PPE checks the generation sampled on RX
++	 * under the same lock as invalidation, including asynchronous FDB moves.
++	 */
++	if (eligible)
++		airoha_ppe_l2_bind(s->sw->ppe, s->hash, &s->eth, in, out, s->sport,
++				   br->ifindex, s->generation);
++unlock:
++	rtnl_unlock();
++done:
++	netdev_put(s->rx, &s->tracker);
++	atomic_dec(&s->sw->pending);
++	kfree(s);
++}
++
++void airoha_switchdev_learn(struct airoha_ppe *ppe, struct sk_buff *skb,
++			    u16 hash, u8 sport, u64 generation)
++{
++	struct airoha_ppe_switchdev *sw;
++	struct airoha_ppe_l2_sample *s;
++	const struct ethhdr *eh = eth_hdr(skb);
++	int port = -1;
++
++	rcu_read_lock();
++	sw = rcu_dereference(ppe->switchdev);
++	if (!sw || !READ_ONCE(sw->ready) || READ_ONCE(sw->stopping) ||
++	    !net_eq(dev_net(skb->dev), &init_net) || skb_vlan_tag_present(skb) ||
++	    !airoha_ppe_l2_frame_ok(eh))
++		goto out;
++
++	if (netdev_uses_dsa(skb->dev)) {
++		struct metadata_dst *md = skb_metadata_dst(skb);
++
++		if (!md || md->type != METADATA_HW_PORT_MUX ||
++		    md->u.port_info.port_id >= AIROHA_MAX_DSA_PORTS)
++			goto out;
++		port = md->u.port_info.port_id;
++	}
++	if (atomic_inc_return(&sw->pending) > AIROHA_L2_MAX_PENDING) {
++		atomic_dec(&sw->pending);
++		goto out;
++	}
++	s = kmalloc_obj(*s, GFP_ATOMIC);
++	if (!s) {
++		atomic_dec(&sw->pending);
++		goto out;
++	}
++
++	INIT_WORK(&s->work, airoha_l2_sample_work);
++	s->sw = sw;
++	s->rx = skb->dev;
++	netdev_hold(s->rx, &s->tracker, GFP_ATOMIC);
++	s->eth = *eh;
++	s->hash = hash;
++	s->sport = sport;
++	s->generation = generation;
++	s->dsa_port = port;
++	queue_work(sw->wq, &s->work);
++out:
++	rcu_read_unlock();
++}
++
++static bool airoha_l2_has_bridge_port(struct airoha_eth *eth)
++{
++	struct airoha_l2_endpoint path;
++	struct net_device *dev;
++
++	for_each_netdev(&init_net, dev)
++		if (airoha_l2_bridge(dev) && airoha_l2_resolve(eth, dev, &path))
++			return true;
++
++	return false;
++}
++
++static void airoha_l2_start_work(struct work_struct *work)
++{
++	struct airoha_ppe_switchdev *sw = container_of(to_delayed_work(work),
++						       struct airoha_ppe_switchdev, start_work);
++	int err = -EBUSY;
++
++	if (READ_ONCE(sw->stopping) || READ_ONCE(sw->ready))
++		return;
++
++	if (rtnl_trylock()) {
++		if (!airoha_l2_has_bridge_port(sw->ppe->eth)) {
++			rtnl_unlock();
++			return;
++		}
++		err = airoha_ppe_l2_start(sw->ppe);
++		rtnl_unlock();
++	}
++	if (!err)
++		WRITE_ONCE(sw->ready, true);
++	else if (err != -EOPNOTSUPP && !READ_ONCE(sw->stopping))
++		queue_delayed_work(sw->wq, &sw->start_work, HZ);
++}
++
++static int airoha_l2_fdb_bridge_ifindex(struct net_device *dev)
++{
++	struct net_device *br;
++	int ifindex = 0;
++
++	rcu_read_lock();
++	br = netif_is_bridge_master(dev) ? dev : netdev_master_upper_dev_get_rcu(dev);
++	if (br && netif_is_bridge_master(br) && net_eq(dev_net(br), &init_net))
++		ifindex = br->ifindex;
++	rcu_read_unlock();
++
++	return ifindex;
++}
++
++static int airoha_l2_fdb_event(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	struct airoha_ppe_switchdev *sw = container_of(nb, struct airoha_ppe_switchdev, fdb_nb);
++	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
++	struct switchdev_notifier_fdb_info *fdb = ptr;
++
++	if (!net_eq(dev_net(dev), &init_net))
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case SWITCHDEV_FDB_ADD_TO_DEVICE:
++	case SWITCHDEV_FDB_DEL_TO_DEVICE:
++		if (!fdb->vid)
++			airoha_ppe_l2_flush_fdb(sw->ppe, airoha_l2_fdb_bridge_ifindex(dev),
++						fdb->addr);
++		break;
++	case SWITCHDEV_BRPORT_CHANGED:
++	case SWITCHDEV_FDB_FLUSH_TO_BRIDGE:
++		airoha_ppe_l2_flush(sw->ppe, NULL);
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static int airoha_l2_port_event(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	struct airoha_ppe_switchdev *sw = container_of(nb, struct airoha_ppe_switchdev, port_nb);
++	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
++
++	if (!net_eq(dev_net(dev), &init_net))
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case SWITCHDEV_PORT_ATTR_SET:
++	case SWITCHDEV_PORT_OBJ_ADD:
++	case SWITCHDEV_PORT_OBJ_DEL:
++		airoha_ppe_l2_flush(sw->ppe, NULL);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static int airoha_l2_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	struct airoha_ppe_switchdev *sw = container_of(nb, struct airoha_ppe_switchdev, netdev_nb);
++
++	switch (event) {
++	case NETDEV_UP:
++	case NETDEV_CHANGEUPPER:
++	case NETDEV_CHANGENAME:
++	case NETDEV_CHANGE:
++		if (rcu_access_pointer(sw->ppe->switchdev) == sw &&
++		    !READ_ONCE(sw->stopping) && !READ_ONCE(sw->ready))
++			queue_delayed_work(sw->wq, &sw->start_work, 0);
++		fallthrough;
++	case NETDEV_PRECHANGEUPPER:
++	case NETDEV_PRECHANGEMTU:
++	case NETDEV_PRE_CHANGEADDR:
++	case NETDEV_CHANGELOWERSTATE:
++	case NETDEV_FEAT_CHANGE:
++	case NETDEV_GOING_DOWN:
++	case NETDEV_UNREGISTER:
++		airoha_ppe_l2_flush(sw->ppe, NULL);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++int airoha_ppe_switchdev_init(struct airoha_ppe *ppe)
++{
++	struct airoha_ppe_switchdev *sw;
++	int err;
++
++	if (!airoha_is_7581(ppe->eth))
++		return 0;
++
++	sw = kzalloc_obj(*sw);
++	if (!sw)
++		return -ENOMEM;
++	sw->wq = alloc_ordered_workqueue("airoha-l2", 0);
++	if (!sw->wq) {
++		kfree(sw);
++		return -ENOMEM;
++	}
++
++	sw->ppe = ppe;
++	sw->fdb_nb.notifier_call = airoha_l2_fdb_event;
++	sw->port_nb.notifier_call = airoha_l2_port_event;
++	sw->netdev_nb.notifier_call = airoha_l2_netdev_event;
++	INIT_DELAYED_WORK(&sw->start_work, airoha_l2_start_work);
++
++	err = switchdev_fwd_cache_register(&sw->fdb_nb);
++	if (err)
++		goto free_sw;
++	err = register_switchdev_blocking_notifier(&sw->port_nb);
++	if (err)
++		goto unregister_fdb;
++	err = register_netdevice_notifier_net(&init_net, &sw->netdev_nb);
++	if (err)
++		goto unregister_port;
++	rcu_assign_pointer(ppe->switchdev, sw);
++	queue_delayed_work(sw->wq, &sw->start_work, 0);
++
++	return 0;
++
++unregister_port:
++	unregister_switchdev_blocking_notifier(&sw->port_nb);
++unregister_fdb:
++	switchdev_fwd_cache_unregister(&sw->fdb_nb);
++free_sw:
++	WRITE_ONCE(sw->stopping, true);
++	cancel_delayed_work_sync(&sw->start_work);
++	destroy_workqueue(sw->wq);
++	kfree(sw);
++	return err;
++}
++
++void airoha_ppe_switchdev_cleanup(struct airoha_ppe *ppe)
++{
++	struct airoha_ppe_switchdev *sw;
++
++	sw = rcu_replace_pointer(ppe->switchdev, NULL, true);
++	if (!sw)
++		return;
++	WRITE_ONCE(sw->stopping, true);
++	synchronize_rcu();
++	unregister_netdevice_notifier_net(&init_net, &sw->netdev_nb);
++	unregister_switchdev_blocking_notifier(&sw->port_nb);
++	switchdev_fwd_cache_unregister(&sw->fdb_nb);
++	cancel_delayed_work_sync(&sw->start_work);
++	destroy_workqueue(sw->wq);
++	airoha_ppe_l2_flush(ppe, NULL);
++	kfree(sw);
++}
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index c20ada3..ad6025a 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -272,6 +272,7 @@
+ #define PPE_FLOW_CFG_IP4_HASH_FLOW_LABEL_MASK	BIT(18)
+ #define PPE_FLOW_CFG_IP4_NAT_FRAG_MASK		BIT(17)
+ #define PPE_FLOW_CFG_IP_PROTO_BLACKLIST_MASK	BIT(16)
++#define PPE_FLOW_CFG_L2_BRIDGE_MASK		BIT(15)
+ #define PPE_FLOW_CFG_IP4_DSLITE_MASK		BIT(14)
+ #define PPE_FLOW_CFG_IP4_NAPT_MASK		BIT(13)
+ #define PPE_FLOW_CFG_IP4_NAT_MASK		BIT(12)
+@@ -341,6 +342,20 @@
+ #define PPE_SRAM_HASH0_MODE_MASK		GENMASK(7, 4)
+ #define PPE_SRAM_TABLE_EN_MASK			BIT(0)
+ 
++#define REG_PPE_L2B_CFG(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x288)
++#define PPE_L2B_CFG_DMAC			BIT(0)
++#define PPE_L2B_CFG_SMAC			BIT(1)
++#define PPE_L2B_CFG_VID				BIT(2)
++#define PPE_L2B_CFG_SPORT			BIT(4)
++#define PPE_L2B_CFG_ETYPE			BIT(5)
++#define PPE_L2B_CFG_ETYPE_DENYLIST		BIT(16)
++#define PPE_L2B_CFG_SECOND_VLAN			BIT(20)
++
++#define REG_PPE_L2B_ETYPE_EN(_n)		(((_n) ? PPE2_BASE : PPE1_BASE) + 0x28c)
++#define PPE_L2B_NUM_ETYPES			16
++#define REG_PPE_L2B_ETYPE(_n, _i)		(((_n) ? PPE2_BASE : PPE1_BASE) + 0x2d0 + \
++						 ((_i) / 2) * 4)
++
+ #define REG_PPE_MTU_BASE(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x304)
+ #define REG_PPE_MTU(_m, _n)			(REG_PPE_MTU_BASE(_m) + (((_n) / 2) << 2))
+ #define FP_EGRESS_MTU_MASK(_n)			GENMASK(13 + (((_n) % 2) << 4), ((_n) % 2) << 4)
