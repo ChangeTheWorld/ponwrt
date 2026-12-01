@@ -428,15 +428,12 @@ index ad35b3b..5cbf7d0 100644
  static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
  				       struct airoha_flow_table_entry *e)
  {
-@@ -1159,7 +1159,7 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+@@ -1159,4 +1159,4 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
  	lockdep_assert_held(&ppe_lock);
  
  	hlist_del_init(&e->list);
 -	if (e->hash != 0xffff) {
 +	if (e->hash != U16_MAX && !airoha_ppe_l2_owned(ppe, e->hash)) {
- 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
- 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
- 					  AIROHA_FOE_STATE_INVALID);
 @@ -1395,7 +1628,7 @@ commit:
  
  static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
@@ -446,14 +443,13 @@ index ad35b3b..5cbf7d0 100644
  {
  	struct airoha_flow_table_entry *e;
  	struct airoha_foe_bridge br = {};
-@@ -1306,5 +1306,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1306,4 +1306,6 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 
  	spin_lock_bh(&ppe_lock);
  
 +	if (airoha_ppe_l2_owned(ppe, hash))
 +		goto unlock;
- 		goto unlock;
  	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
- 	if (!hwe)
 @@ -1460,6 +1693,11 @@ l2_lookup:
  				   airoha_l2_flow_table_params);
  	if (e)
@@ -466,8 +462,7 @@ index ad35b3b..5cbf7d0 100644
  unlock:
  	spin_unlock_bh(&ppe_lock);
  }
-@@ -1436,8 +1436,13 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
- 		struct airoha_foe_entry *hwe;
+@@ -1436,4 +1436,9 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
  		u32 ib1, state;
  		int idle;
  
@@ -477,21 +472,14 @@ index ad35b3b..5cbf7d0 100644
 +			continue;
 +		}
  		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
- 			iter->hash = U16_MAX;
- 			airoha_ppe_foe_remove_flow(ppe, iter);
- 			continue;
-@@ -1474,5 +1474,11 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+@@ -1474,3 +1474,7 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
  	if (e->hash == 0xffff)
  		goto unlock;
 +	if (airoha_ppe_l2_owned(ppe, e->hash)) {
 +		e->hash = U16_MAX;
 +		goto unlock;
 +	}
-+	if (!e->nat66_peer_cookie &&
-+	    (airoha_ppe_nat66_reserved(ppe, e->hash) || airoha_ppe_l2_owned(ppe, e->hash))) {
- 		e->hash = U16_MAX;
- 		return;
- 	}
+ 	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
 @@ -1954,6 +2194,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  	if (err < 0)
  		goto remove_foe_entry;
@@ -597,7 +585,7 @@ index ad35b3b..5cbf7d0 100644
  	eth->ppe = ppe;
  
  	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
-@@ -2158,7 +2158,15 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
+@@ -2158,4 +2158,12 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
  {
 +	struct airoha_ppe *ppe = eth->ppe;
  	struct airoha_npu *npu;
@@ -610,9 +598,6 @@ index ad35b3b..5cbf7d0 100644
 +	spin_unlock_bh(&ppe_lock);
 +	disable_delayed_work_sync(&ppe->l2_reclaim);
 +	airoha_ppe_l2_flush(ppe, NULL);
- 	if (eth->ppe->nat66_slots)
- 		disable_delayed_work_sync(&eth->ppe->nat66_reclaim);
- 
 @@ -2383,6 +2692,9 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
  
  	mutex_unlock(&flow_offload_mutex);
