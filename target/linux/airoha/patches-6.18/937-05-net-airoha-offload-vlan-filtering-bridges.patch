@@ -1,0 +1,262 @@
+Subject: [PATCH] net: airoha: offload VLAN-filtered bridge unicast on AN7581
+
+Classify untagged and priority-tagged ingress by PVID and look up both
+MAC addresses in the effective bridge VLAN. Require forwarding
+membership on both ports. Scope FDB invalidation to the bridge and VID.
+
+Keep the learned input key independent of the output action. Insert,
+retain or strip the bridge tag according to egress policy. Copy PCP
+and DEI when the bridge retains the input tag. Set them to zero on a
+new tag, including after DSA strips a matching ingress PVID tag.
+
+A different TPID is payload in the ingress PVID. Preserve that tag on
+untagged egress and leave paths requiring an extra tag to the bridge.
+
+OpenAI Codex assisted with implementation and testing.
+
+---
+ drivers/net/ethernet/airoha/airoha_eth.h           | 15 ++--
+ drivers/net/ethernet/airoha/airoha_ppe.c           | 25 ++++---
+ drivers/net/ethernet/airoha/airoha_ppe_switchdev.c | 83 +++++++++++++++++++---
+ 3 files changed, 97 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index b5da296..cc43f8b 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -888,17 +888,24 @@ struct airoha_l2_frame {
+ 	u16 vid;
+ };
+ 
++struct airoha_l2_vlan_path {
++	u16 fdb_vid;
++	u16 out_vid;
++	__be16 out_proto;
++	bool copy_pcp;
++};
++
+ void airoha_ppe_check_eth_skb(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash, u8 sport);
+ int airoha_ppe_l2_start(struct airoha_ppe *ppe);
+-int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, const u8 *addr);
++int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, int vid, const u8 *addr);
+ static inline int airoha_ppe_l2_flush(struct airoha_ppe *ppe, const u8 *addr)
+ {
+-	return airoha_ppe_l2_flush_fdb(ppe, 0, addr);
++	return airoha_ppe_l2_flush_fdb(ppe, 0, -1, addr);
+ }
+ 
+ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct airoha_l2_frame *frame,
+-		       struct net_device *in, struct net_device *out, u8 sport,
+-		       int bridge_ifindex, u64 generation);
++		       const struct airoha_l2_vlan_path *vlan, struct net_device *in,
++		       struct net_device *out, u8 sport, int bridge_ifindex, u64 generation);
+ #ifdef CONFIG_NET_AIROHA_SWITCHDEV
+ int airoha_ppe_switchdev_init(struct airoha_ppe *ppe);
+ void airoha_ppe_switchdev_cleanup(struct airoha_ppe *ppe);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index a49a97b..47f51fe 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1358,6 +1358,7 @@ struct airoha_l2_slot {
+ 	int bridge_ifindex;
+ 	u32 key;
+ 	u16 ingress_vlan;
++	u16 fdb_vid;
+ };
+ 
+ /* A native bridge slot is pinned while a switchdev binding owns it. Keep
+@@ -1430,7 +1431,7 @@ static void airoha_ppe_l2_reclaim_work(struct work_struct *work)
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
+-int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, const u8 *addr)
++int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, int vid, const u8 *addr)
+ {
+ 	unsigned long hash;
+ 	struct airoha_l2_slot *slot;
+@@ -1439,7 +1440,8 @@ int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, const u8
+ 	spin_lock_bh(&ppe_lock);
+ 	ppe->l2_generation++;
+ 	xa_for_each(&ppe->l2_slots, hash, slot) {
+-		if (bridge_ifindex && slot->bridge_ifindex != bridge_ifindex)
++		if ((bridge_ifindex && slot->bridge_ifindex != bridge_ifindex) ||
++		    (vid >= 0 && slot->fdb_vid != vid))
+ 			continue;
+ 		if (!addr || ether_addr_equal_unaligned(addr, slot->eth.h_source) ||
+ 		    ether_addr_equal_unaligned(addr, slot->eth.h_dest))
+@@ -1456,8 +1458,8 @@ int airoha_ppe_l2_flush_fdb(struct airoha_ppe *ppe, int bridge_ifindex, const u8
+  * that the original hardware tuple and FDB generation still describe it.
+  */
+ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct airoha_l2_frame *frame,
+-		       struct net_device *in, struct net_device *out, u8 sport,
+-		       int bridge_ifindex, u64 generation)
++		       const struct airoha_l2_vlan_path *vlan, struct net_device *in,
++		       struct net_device *out, u8 sport, int bridge_ifindex, u64 generation)
+ {
+ 	struct airoha_flow_data data = { .eth = frame->eth };
+ 	struct airoha_foe_entry tmpl, *hwe;
+@@ -1474,10 +1476,10 @@ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct airoha_l2_
+ 	if (!owner)
+ 		return -ENOMEM;
+ 
+-	if (frame->vlan_proto) {
++	if (vlan->out_proto) {
+ 		data.vlan.num = 1;
+-		data.vlan.hdr[0].id = frame->vid;
+-		data.vlan.hdr[0].proto = frame->vlan_proto;
++		data.vlan.hdr[0].id = vlan->out_vid;
++		data.vlan.hdr[0].proto = vlan->out_proto;
+ 	}
+ 
+ 	mutex_lock(&flow_offload_mutex);
+@@ -1506,6 +1508,7 @@ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct airoha_l2_
+ 
+ 	owner->eth = frame->eth;
+ 	owner->ingress_vlan = hwe->l2b.ingress_vlan;
++	owner->fdb_vid = vlan->fdb_vid;
+ 	owner->bridge_ifindex = bridge_ifindex;
+ 	owner->key = hwe->l2b.key;
+ 	err = xa_insert(&ppe->l2_slots, hash, owner, GFP_ATOMIC);
+@@ -1521,12 +1524,12 @@ int airoha_ppe_l2_bind(struct airoha_ppe *ppe, u16 hash, const struct airoha_l2_
+ 	hwe->ib1 = (hwe->ib1 & AIROHA_FOE_IB1_BIND_UDP) | (tmpl.ib1 & ~AIROHA_FOE_IB1_BIND_TTL) |
+ 		   AIROHA_FOE_IB1_BIND_STATIC |
+ 		   FIELD_PREP(AIROHA_FOE_IB1_BIND_TIMESTAMP, airoha_ppe_get_timestamp(ppe));
+-	if (frame->vlan_proto) {
+-		/* VPM selects the outer TPID. Copy PCP and DEI from each input packet. */
+-		u32 vpm = frame->vlan_proto == htons(ETH_P_8021Q) ? 1 : 2;
++	if (vlan->out_proto) {
++		u32 vpm = vlan->out_proto == htons(ETH_P_8021Q) ? 1 : 2;
+ 
+ 		hwe->ib1 = u32_replace_bits(hwe->ib1, vpm, AIROHA_FOE_IB1_BIND_VPM);
+-		hwe->l2b.ib2 |= AIROHA_FOE_IB2_PCP;
++		if (vlan->copy_pcp)
++			hwe->l2b.ib2 |= AIROHA_FOE_IB2_PCP;
+ 	}
+ 	/* Native L2B carries the original PPPoE session header on egress. */
+ 	if (frame->eth.h_proto == htons(ETH_P_PPP_SES))
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c b/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
+index 7c66bd2..f5c129a 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_switchdev.c
+@@ -52,8 +52,7 @@ static bool airoha_l2_bridge_ok(struct net_device *br)
+ 	struct net_device *lower;
+ 	struct list_head *iter;
+ 
+-	if (!netif_running(br) || br->flags & IFF_PROMISC ||
+-	    br_vlan_enabled(br) || br_mst_enabled(br))
++	if (!netif_running(br) || br->flags & IFF_PROMISC || br_mst_enabled(br))
+ 		return false;
+ 
+ 	/* ARP and IPv6 neighbour discovery may be answered on another port. */
+@@ -229,10 +228,76 @@ static bool airoha_l2_vlan_upper(struct net_device *dev, const struct airoha_l2_
+ 	return false;
+ }
+ 
++static bool airoha_l2_dsa_untags_pvid(struct net_device *dev)
++{
++#if IS_REACHABLE(CONFIG_NET_DSA)
++	struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++	return !IS_ERR(dp) && dp->ds->untag_vlan_aware_bridge_pvid;
++#else
++	return false;
++#endif
++}
++
++static struct net_device *
++airoha_l2_fdb_egress(struct net_device *br, struct net_device *in,
++		     const struct airoha_l2_frame *frame, struct airoha_l2_vlan_path *vlan)
++{
++	bool filtering = br_vlan_enabled(br), foreign_tag = false;
++	struct bridge_vlan_info info;
++	struct net_device *out;
++	u16 proto = 0;
++
++	vlan->out_proto = frame->vlan_proto;
++	vlan->out_vid = frame->vid;
++	vlan->copy_pcp = !!frame->vlan_proto;
++	vlan->fdb_vid = 0;
++
++	if (filtering) {
++		if (br_vlan_get_proto(br, &proto))
++			return NULL;
++		/* A tag with a different TPID is payload in this bridge. */
++		foreign_tag = frame->vlan_proto && frame->vlan_proto != htons(proto);
++		if (!br_vlan_get_fwd_info_rcu(in, foreign_tag ? 0 : frame->vid, &info))
++			return NULL;
++		vlan->fdb_vid = info.vid;
++		/* DSA clears this tag before the bridge assigns the PVID again. */
++		if (!foreign_tag && frame->vid && (info.flags & BRIDGE_VLAN_INFO_PVID) &&
++		    airoha_l2_dsa_untags_pvid(in))
++			vlan->copy_pcp = false;
++	}
++
++	if (br_switchdev_fdb_find_port(br, frame->eth.h_source, vlan->fdb_vid) != in)
++		return NULL;
++	out = br_switchdev_fdb_find_port(br, frame->eth.h_dest, vlan->fdb_vid);
++	if (!out || out == in || airoha_l2_bridge(out) != br)
++		return NULL;
++	if (!filtering)
++		return out;
++
++	if (!br_vlan_get_fwd_info_rcu(out, vlan->fdb_vid, &info))
++		return NULL;
++	if (info.flags & BRIDGE_VLAN_INFO_UNTAGGED) {
++		if (!foreign_tag) {
++			vlan->out_proto = 0;
++			vlan->out_vid = 0;
++			vlan->copy_pcp = false;
++		}
++	} else {
++		if (foreign_tag)
++			return NULL; /* Pushing the bridge tag would create a stack. */
++		vlan->out_proto = htons(proto);
++		vlan->out_vid = vlan->fdb_vid;
++	}
++
++	return out;
++}
++
+ static void airoha_l2_sample_work(struct work_struct *work)
+ {
+ 	struct airoha_ppe_l2_sample *s = container_of(work, struct airoha_ppe_l2_sample, work);
+ 	struct net_device *br, *in, *out;
++	struct airoha_l2_vlan_path vlan;
+ 	bool eligible = false;
+ 
+ 	/* A sample is only a hint. Another packet can retry after a topology change. */
+@@ -253,11 +318,8 @@ static void airoha_l2_sample_work(struct work_struct *work)
+ 	     (in != s->rx && airoha_l2_vlan_upper(s->rx, &s->frame))))
+ 		goto unlock_rcu;
+ 
+-	/* A VLAN-unaware bridge learns every packet in FDB VID 0. */
+-	out = br_switchdev_fdb_find_port(br, s->frame.eth.h_dest, 0);
+-	if (out && out != in && airoha_l2_bridge(out) == br &&
+-	    br_switchdev_fdb_find_port(br, s->frame.eth.h_source, 0) == in &&
+-	    airoha_l2_path_ok(s, in, out) && airoha_l2_port_ok(in) &&
++	out = airoha_l2_fdb_egress(br, in, &s->frame, &vlan);
++	if (out && airoha_l2_path_ok(s, in, out) && airoha_l2_port_ok(in) &&
+ 	    airoha_l2_port_ok(out) && in->mtu <= out->mtu)
+ 		eligible = airoha_switchdev_policy_ok(br, in, out);
+ unlock_rcu:
+@@ -267,7 +329,7 @@ unlock_rcu:
+ 	 * under the same lock as invalidation, including asynchronous FDB moves.
+ 	 */
+ 	if (eligible)
+-		airoha_ppe_l2_bind(s->sw->ppe, s->hash, &s->frame, in, out, s->sport,
++		airoha_ppe_l2_bind(s->sw->ppe, s->hash, &s->frame, &vlan, in, out, s->sport,
+ 				   br->ifindex, s->generation);
+ unlock:
+ 	rtnl_unlock();
+@@ -384,9 +446,8 @@ static int airoha_l2_fdb_event(struct notifier_block *nb, unsigned long event, v
+ 	switch (event) {
+ 	case SWITCHDEV_FDB_ADD_TO_DEVICE:
+ 	case SWITCHDEV_FDB_DEL_TO_DEVICE:
+-		if (!fdb->vid)
+-			airoha_ppe_l2_flush_fdb(sw->ppe, airoha_l2_fdb_bridge_ifindex(dev),
+-						fdb->addr);
++		airoha_ppe_l2_flush_fdb(sw->ppe, airoha_l2_fdb_bridge_ifindex(dev),
++					fdb->vid, fdb->addr);
+ 		break;
+ 	case SWITCHDEV_BRPORT_CHANGED:
+ 	case SWITCHDEV_FDB_FLUSH_TO_BRIDGE:
