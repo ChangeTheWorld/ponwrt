@@ -36,8 +36,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
-
-      - name: Free build space
+      
+      - name: Add luci-app-airoha-npu
+        run: |
+          git clone https://github.com/ ChangeTheWorld/luci-app-airoha-npu.git package/luci-app-airoha-npu
+      
+       - name: Free build space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           sudo apt-get clean
