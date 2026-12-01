@@ -1,0 +1,137 @@
+Subject: [PATCH] bridge: expose port VLAN policy for forwarding caches
+
+A cache for individual unicast flows needs the bridge VID selected on
+ingress, forwarding membership on both ports, and the egress tagging
+flags. Add an RCU lookup for that policy, including PVID classification.
+Keep frames in the bridge when software VLAN statistics are enabled.
+
+Notify forwarding caches when per-VLAN state or statistics change.
+Also invalidate if a port VLAN deletion fails after its PVID was cleared.
+Port VLAN object and bridge attribute notifications already cover normal
+membership, PVID, egress tagging and filtering configuration changes.
+
+OpenAI Codex assisted with implementation and testing.
+
+---
+ include/linux/if_bridge.h    |  8 ++++++++
+ net/bridge/br_vlan.c         | 45 ++++++++++++++++++++++++++++++++++++++++++++
+ net/bridge/br_vlan_options.c |  2 ++
+ 3 files changed, 55 insertions(+)
+
+diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
+index 60452a9..5ba1058 100644
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -120,6 +120,8 @@ int br_vlan_get_info(const struct net_device *dev, u16 vid,
+ 		     struct bridge_vlan_info *p_vinfo);
+ int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid,
+ 			 struct bridge_vlan_info *p_vinfo);
++bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++			      struct bridge_vlan_info *info);
+ bool br_mst_enabled(const struct net_device *dev);
+ int br_mst_get_info(const struct net_device *dev, u16 msti, unsigned long *vids);
+ int br_mst_get_state(const struct net_device *dev, u16 msti, u8 *state);
+@@ -156,6 +158,12 @@ static inline int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid,
+ 	return -EINVAL;
+ }
+ 
++static inline bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++					    struct bridge_vlan_info *info)
++{
++	return false;
++}
++
+ static inline bool br_mst_enabled(const struct net_device *dev)
+ {
+ 	return false;
+diff --git a/net/bridge/br_vlan.c b/net/bridge/br_vlan.c
+index d6a4092..916444b 100644
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -427,6 +427,9 @@ static int __vlan_del(struct net_bridge_vlan *v)
+ 
+ 	br_vlan_put_master(masterv);
+ out:
++	/* A device can veto deletion after the software PVID was cleared. */
++	if (err && p)
++		switchdev_fwd_cache_invalidate(p->dev);
+ 	return err;
+ }
+ 
+@@ -1024,7 +1027,10 @@ int br_vlan_set_stats(struct net_bridge *br, unsigned long val)
+ 	switch (val) {
+ 	case 0:
+ 	case 1:
++		if (br_opt_get(br, BROPT_VLAN_STATS_ENABLED) == !!val)
++			break;
+ 		br_opt_toggle(br, BROPT_VLAN_STATS_ENABLED, !!val);
++		switchdev_fwd_cache_invalidate(br->dev);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -1559,6 +1565,45 @@ int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid,
+ }
+ EXPORT_SYMBOL_GPL(br_vlan_get_info_rcu);
+ 
++/**
++ * br_vlan_get_fwd_info_rcu - look up a port VLAN for cached forwarding
++ * @dev: bridge port
++ * @vid: bridge VLAN ID, or zero to classify an ingress frame by its PVID
++ * @info: resolved VLAN ID and port VLAN flags
++ *
++ * Return true when the port VLAN is forwarding and the bridge does not
++ * require software VLAN accounting. The caller must hold the RCU read lock.
++ */
++bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++			      struct bridge_vlan_info *info)
++{
++	struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_vlan *v;
++	u16 pvid;
++
++	if (!p || !br_opt_get(p->br, BROPT_VLAN_ENABLED) ||
++	    br_opt_get(p->br, BROPT_VLAN_STATS_ENABLED))
++		return false;
++
++	vg = nbp_vlan_group_rcu(p);
++	pvid = br_get_pvid(vg);
++	if (!vid) {
++		if (!pvid || br_vlan_get_pvid_state(vg) != BR_STATE_FORWARDING)
++			return false;
++		vid = pvid;
++	}
++
++	v = br_vlan_find(vg, vid);
++	if (!v || br_vlan_get_state(v) != BR_STATE_FORWARDING)
++		return false;
++
++	info->vid = vid;
++	info->flags = br_vlan_flags(v, pvid);
++	return true;
++}
++EXPORT_SYMBOL_GPL(br_vlan_get_fwd_info_rcu);
++
+ static int br_vlan_is_bind_vlan_dev(const struct net_device *dev)
+ {
+ 	return is_vlan_dev(dev) &&
+diff --git a/net/bridge/br_vlan_options.c b/net/bridge/br_vlan_options.c
+index 4a736e0..ea77c6f 100644
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -5,6 +5,7 @@
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <net/ip_tunnels.h>
++#include <net/switchdev.h>
+ 
+ #include "br_private.h"
+ #include "br_private_tunnel.h"
+@@ -123,6 +124,7 @@ static int br_vlan_modify_state(struct net_bridge_vlan_group *vg,
+ 		br_vlan_set_pvid_state(vg, state);
+ 
+ 	br_vlan_set_state(v, state);
++	switchdev_fwd_cache_invalidate(br->dev);
+ 	*changed = true;
+ 
+ 	return 0;
