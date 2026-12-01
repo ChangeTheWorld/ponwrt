@@ -19,12 +19,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-an7581-${{ github.ref }}
+  group: an7581-firmware-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build AN7581 multi-profile firmware
+    name: Build AN7581 multi-profile images
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -32,10 +32,13 @@ jobs:
       FORCE_UNSAFE_CONFIGURE: 1
 
     steps:
-      - name: Checkout
+      - name: Checkout branch
         uses: actions/checkout@v4
+        with:
+          ref: an7581-switchdev-l2-offload
+          fetch-depth: 0
 
-      - name: Free runner disk space
+      - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
           sudo apt-get clean
@@ -56,55 +59,48 @@ jobs:
             python3-pyelftools qemu-utils rsync scons squashfs-tools subversion swig \
             texinfo unzip wget zlib1g-dev zstd
 
-      - name: Cache downloads
+      - name: Cache downloaded sources
         uses: actions/cache@v4
         with:
           path: dl
-          key: ponwrt-dl-an7581-${{ hashFiles('feeds.conf.default', 'configs/an7581.config', 'configs/release.config') }}
+          key: an7581-downloads-${{ hashFiles('feeds.conf.default', 'configs/an7581.config', 'configs/release.config') }}
           restore-keys: |
-            ponwrt-dl-an7581-
+            an7581-downloads-
 
       - name: Update and install feeds
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configure AN7581 profiles
+      - name: Load AN7581 multi-profile configuration
         run: |
           cp configs/an7581.config .config
-          # Add the ONU utilities and LuCI applications required by the project.
-          cat >> .config <<'EOF'
-          CONFIG_PACKAGE_airoha-pond=y
-          CONFIG_PACKAGE_airoha-ponctl=y
-          CONFIG_PACKAGE_airoha-pon-debug=y
-          CONFIG_PACKAGE_luci-app-onu=y
-          CONFIG_PACKAGE_luci-app-pon-status=y
-          CONFIG_PACKAGE_luci-app-airoha-npu=y
-          EOF
           make defconfig
+          grep -E 'CONFIG_TARGET_airoha_an7581=y|CONFIG_TARGET_MULTI_PROFILE=y|CONFIG_LINUX_6_18=y' .config
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y' .config)" -gt 1
 
-      - name: Download sources and packages
+      - name: Download build sources
         run: make download -j"$(nproc)" V=s
 
-      - name: Compile firmware
+      - name: Compile
         run: make -j2 V=s
 
-      - name: Generate firmware checksums and build manifest
+      - name: Verify output and create manifest
         run: |
-          TARGET_DIR="bin/targets/airoha/an7581"
-          test -d "$TARGET_DIR"
-          find "$TARGET_DIR" -type f -maxdepth 2 -print
-          (cd "$TARGET_DIR" && find . -type f ! -name sha256sums -print0 | sort -z | xargs -0 sha256sum > sha256sums)
+          OUT="bin/targets/airoha/an7581"
+          test -d "$OUT"
+          find "$OUT" -maxdepth 2 -type f -print
+          (cd "$OUT" && find . -type f ! -name sha256sums -print0 | sort -z | xargs -0 sha256sum > sha256sums)
           {
             echo "Repository: $GITHUB_REPOSITORY"
             echo "Branch: $GITHUB_REF_NAME"
             echo "Commit: $GITHUB_SHA"
             echo "Target: Airoha AN7581"
-            echo "Config: configs/an7581.config (multi-profile)"
-            echo "Build date (UTC): $(date -u +'%Y-%m-%d %H:%M:%S')"
-          } > "$TARGET_DIR/build-manifest.txt"
+            echo "Configuration: configs/an7581.config (multi-profile)"
+            echo "Build time UTC: $(date -u +'%Y-%m-%d %H:%M:%S')"
+          } > "$OUT/build-manifest.txt"
 
-      - name: Upload AN7581 firmware artifacts
+      - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
           name: PonWrt-AN7581-${{ github.sha }}
