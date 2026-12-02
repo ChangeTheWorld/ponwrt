@@ -66,9 +66,20 @@ jobs:
           rm -f "/tmp/${RISCV_GCC_ARCHIVE}"
 
           RISCV_GCC_DIR="/opt/xpack-riscv-none-elf-gcc-${RISCV_GCC_VERSION}"
-          test -x "${RISCV_GCC_DIR}/bin/riscv-none-elf-gcc"
-          echo "${RISCV_GCC_DIR}/bin" >> "${GITHUB_PATH}"
-          "${RISCV_GCC_DIR}/bin/riscv-none-elf-gcc" --version
+          RISCV_BIN="${RISCV_GCC_DIR}/bin"
+          test -x "${RISCV_BIN}/riscv-none-elf-gcc"
+
+          # ClankerNPU expects the riscv64-unknown-elf-* prefix.
+          # xPack names the same bare-metal tools riscv-none-elf-*.
+          for tool in gcc ld objcopy objdump size; do
+            test -x "${RISCV_BIN}/riscv-none-elf-${tool}"
+            ln -sf "riscv-none-elf-${tool}" "${RISCV_BIN}/riscv64-unknown-elf-${tool}"
+          done
+
+          echo "${RISCV_BIN}" >> "${GITHUB_PATH}"
+          riscv64-unknown-elf-gcc --version
+          riscv64-unknown-elf-ld --version
+          riscv64-unknown-elf-objcopy --version
 
       - name: Update feeds
         run: |
