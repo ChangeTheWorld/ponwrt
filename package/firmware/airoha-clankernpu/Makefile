@@ -44,10 +44,10 @@ endef
 define Package/airoha-en7581-clankernpu-nowifi/install
 	$(INSTALL_DIR) $(1)/lib/firmware/airoha
 	$(INSTALL_DATA) \
-		$(PKG_BUILD_DIR)/firmwares/an7581_npu_rv32.bin \
+		$(PKG_BUILD_DIR)/build/AN7581_NOWIFI/npu_rv32.bin \
 		$(1)/lib/firmware/airoha/an7581_npu_rv32.bin
 	$(INSTALL_DATA) \
-		$(PKG_BUILD_DIR)/firmwares/an7581_npu_data.bin \
+		$(PKG_BUILD_DIR)/build/AN7581_NOWIFI/npu_data.bin \
 		$(1)/lib/firmware/airoha/an7581_npu_data.bin
 endef
 
