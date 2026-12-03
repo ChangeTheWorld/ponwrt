@@ -40,10 +40,10 @@ jobs:
           set -euo pipefail
           mkdir -p "${NPU_PREBUILT_DIR}"
           if gh release view clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release download clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" --pattern 'an7581_npu_*.bin' --pattern 'SHA256SUMS' --dir "${NPU_PREBUILT_DIR}" || true
+            gh release download clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" --pattern 'an7581_npu_*.bin' --pattern 'SHA256SUMS' --pattern 'SOURCE_COMMIT' --dir "${NPU_PREBUILT_DIR}" || true
           fi
 
-          if test -s "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin" && test -s "${NPU_PREBUILT_DIR}/an7581_npu_data.bin" && test -s "${NPU_PREBUILT_DIR}/SHA256SUMS" && (cd "${NPU_PREBUILT_DIR}" && sha256sum -c SHA256SUMS); then
+          if test -s "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin" && test -s "${NPU_PREBUILT_DIR}/an7581_npu_data.bin" && test -s "${NPU_PREBUILT_DIR}/SHA256SUMS" && test -s "${NPU_PREBUILT_DIR}/SOURCE_COMMIT" && grep -qx '735529c10d5120e10f7e4a6ddf97fb384fce9903' "${NPU_PREBUILT_DIR}/SOURCE_COMMIT" && (cd "${NPU_PREBUILT_DIR}" && sha256sum -c SHA256SUMS); then
             echo "NPU_CACHE_HIT=true" >> "${GITHUB_ENV}"
             echo "Restored and verified saved ClankerNPU binaries."
           else
