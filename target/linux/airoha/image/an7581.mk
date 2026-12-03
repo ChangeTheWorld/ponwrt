@@ -350,7 +350,6 @@ define Device/nokia_xg-040g-md-common
     kmod-usb-ledtrig-usbport kmod-usb3 kmod-airoha-en7572 \
     kmod-airoha-xpon airoha-ponctl airoha-pond \
     airoha-en7581-clankernpu-nowifi \
-    tc-full kmod-sched-flower \
     $(AIROHA_USB_STORAGE_PACKAGES)
 endef
 
@@ -378,6 +377,7 @@ endef
 
 define Device/nokia_xg-040g-md-ubi
   $(call Device/nokia_xg-040g-md-common)
+  DEVICE_PACKAGES += tc-full kmod-sched-flower
   DEVICE_VARIANT := (UBI)
   DEVICE_DTS := an7581-nokia_xg-040g-md-ubi
   SUPPORTED_DEVICES += nokia,xg-040g-md-ubi-usb-sfp
@@ -387,6 +387,7 @@ TARGET_DEVICES += nokia_xg-040g-md-ubi
 
 define Device/nokia_xg-040g-md-ubi-usb-sfp
   $(call Device/nokia_xg-040g-md-common)
+  DEVICE_PACKAGES += tc-full kmod-sched-flower
   DEVICE_VARIANT := (UBI-USB-SFP)
   DEVICE_DTS := an7581-nokia_xg-040g-md-ubi-usb-sfp
   SUPPORTED_DEVICES += nokia,xg-040g-md-ubi
