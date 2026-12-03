@@ -15,20 +15,29 @@ on:
   push:
     branches:
       - master
+      - an7581-clankernpu-foe
     paths:
       - "configs/**"
       - "feeds.conf.default"
+      - "package/firmware/airoha-clankernpu/**"
       - ".github/workflows/**"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ponwrt-build-${{ github.ref }}-${{ inputs.soc || 'an7581' }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: Build PonWrt (${{ inputs.soc || 'an7581' }})
     runs-on: ubuntu-22.04
+    timeout-minutes: 360
 
     env:
       TZ: Asia/Shanghai
+      SOC: ${{ inputs.soc || 'an7581' }}
 
     steps:
       - name: Checkout
@@ -69,17 +78,12 @@ jobs:
           RISCV_BIN="${RISCV_GCC_DIR}/bin"
           test -x "${RISCV_BIN}/riscv-none-elf-gcc"
 
-          # ClankerNPU expects riscv64-unknown-elf-*; xPack ships
-          # the equivalent tools as riscv-none-elf-*.
-          # /opt is root-owned because extraction used sudo, so create
-          # aliases with sudo as well.
           for tool in gcc ld objcopy objdump size; do
             test -x "${RISCV_BIN}/riscv-none-elf-${tool}"
             sudo ln -sf "riscv-none-elf-${tool}" "${RISCV_BIN}/riscv64-unknown-elf-${tool}"
           done
 
           echo "${RISCV_BIN}" >> "${GITHUB_PATH}"
-          # GITHUB_PATH is applied only to subsequent steps; update this shell too.
           export PATH="${RISCV_BIN}:${PATH}"
           riscv64-unknown-elf-gcc --version
           riscv64-unknown-elf-ld --version
@@ -88,16 +92,13 @@ jobs:
           riscv64-unknown-elf-size --version
 
       - name: Update feeds
-        run: |
-          ./scripts/feeds update -a
+        run: ./scripts/feeds update -a
 
       - name: Install feeds
-        run: |
-          ./scripts/feeds install -a
+        run: ./scripts/feeds install -a
 
       - name: Select target configuration
         run: |
-          SOC="${{ inputs.soc || 'an7581' }}"
           cp "configs/${SOC}.config" .config
 
       - name: Enable ONU CONFIG
@@ -113,14 +114,45 @@ jobs:
       - name: Generate config
         run: |
           make defconfig
+          grep -q '^CONFIG_PACKAGE_airoha-en7581-clankernpu-nowifi=y$' .config
 
       - name: Download packages
-        run: |
-          make download -j8
+        run: make download -j8
 
-      - name: Compile
+      # Stage 1: build and validate only the ClankerNPU package.
+      # The full firmware build is blocked unless both NPU binaries and its APK exist.
+      - name: Stage 1 - Build ClankerNPU package only
         run: |
+          set -euxo pipefail
+          export PATH="/opt/xpack-riscv-none-elf-gcc-14.2.0-3/bin:${PATH}"
+
+          make tools/install toolchain/install -j2 V=s
+          make package/firmware/airoha-clankernpu/compile V=s
+
+          NPU_BUILD_DIR="$(find build_dir -type d -path '*/airoha-clankernpu-2026.09.29/build/AN7581_NOWIFI' -print -quit)"
+          test -n "${NPU_BUILD_DIR}"
+          test -s "${NPU_BUILD_DIR}/npu_rv32.bin"
+          test -s "${NPU_BUILD_DIR}/npu_data.bin"
+
+          NPU_APK="$(find bin/packages -type f -name 'airoha-en7581-clankernpu-nowifi-*.apk' -print -quit)"
+          test -n "${NPU_APK}"
+          echo "ClankerNPU build validation passed:"
+          ls -lh "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_APK}"
+
+      # Stage 2 runs only after Stage 1 succeeds, reusing the same build tree.
+      - name: Stage 2 - Compile complete firmware
+        run: |
+          set -euxo pipefail
+          export PATH="/opt/xpack-riscv-none-elf-gcc-14.2.0-3/bin:${PATH}"
           make -j2 V=s
+
+      - name: Verify firmware images
+        run: |
+          set -euxo pipefail
+          TARGET_DIR="bin/targets/airoha/${SOC}"
+          test -d "${TARGET_DIR}"
+          find "${TARGET_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort
+          test -n "$(find "${TARGET_DIR}" -maxdepth 1 -type f \( -name '*.itb' -o -name '*.bin' \) -print -quit)"
 
       - name: Upload firmware
         uses: actions/upload-artifact@v4
