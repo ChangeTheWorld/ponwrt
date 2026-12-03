@@ -74,6 +74,7 @@ jobs:
             swig texinfo unzip wget zlib1g-dev zstd
 
       - name: Install RISC-V GCC 14.2.0
+        if: env.NPU_CACHE_HIT != 'true'
         run: |
           set -euxo pipefail
           RISCV_GCC_VERSION="14.2.0-3"
@@ -162,6 +163,7 @@ jobs:
           mkdir -p "${NPU_PREBUILT_DIR}"
           install -m 0644 "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin"
           install -m 0644 "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_PREBUILT_DIR}/an7581_npu_data.bin"
+          printf '%s\n' '735529c10d5120e10f7e4a6ddf97fb384fce9903' > "${NPU_PREBUILT_DIR}/SOURCE_COMMIT"
           (cd "${NPU_PREBUILT_DIR}" && sha256sum an7581_npu_rv32.bin an7581_npu_data.bin > SHA256SUMS)
 
       - name: Publish reusable ClankerNPU binaries
@@ -178,6 +180,7 @@ jobs:
             prebuilt-npu/an7581_npu_rv32.bin
             prebuilt-npu/an7581_npu_data.bin
             prebuilt-npu/SHA256SUMS
+            prebuilt-npu/SOURCE_COMMIT
           overwrite_files: true
           make_latest: false
           token: ${{ secrets.GITHUB_TOKEN }}
