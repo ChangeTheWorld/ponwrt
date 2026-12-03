@@ -1,43 +1,32 @@
-name: PonWrt Build
+name: PonWrt XG-040G-MD Build
 
 on:
   workflow_dispatch:
-    inputs:
-      soc:
-        description: "Target SoC"
-        type: choice
-        required: true
-        default: an7581
-        options:
-          - an7581
-          - an7583
-
   push:
     branches:
-      - master
       - an7581-clankernpu-foe
     paths:
-      - "configs/**"
+      - "configs/an7581.config"
       - "feeds.conf.default"
       - "package/firmware/airoha-clankernpu/**"
-      - ".github/workflows/**"
+      - "target/linux/airoha/**"
+      - ".github/workflows/build-ponwrt.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ponwrt-build-${{ github.ref }}-${{ inputs.soc || 'an7581' }}
+  group: ponwrt-xg040g-md-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build PonWrt (${{ inputs.soc || 'an7581' }})
+    name: Build Nokia XG-040G-MD (AN7581)
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
     env:
       TZ: Asia/Shanghai
-      SOC: ${{ inputs.soc || 'an7581' }}
 
     steps:
       - name: Checkout
@@ -66,6 +55,7 @@ jobs:
 
       - name: Install RISC-V GCC 14.2.0
         run: |
+          set -euxo pipefail
           RISCV_GCC_VERSION="14.2.0-3"
           RISCV_GCC_ARCHIVE="xpack-riscv-none-elf-gcc-${RISCV_GCC_VERSION}-linux-x64.tar.gz"
           RISCV_GCC_URL="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${RISCV_GCC_VERSION}/${RISCV_GCC_ARCHIVE}"
@@ -97,13 +87,17 @@ jobs:
       - name: Install feeds
         run: ./scripts/feeds install -a
 
-      - name: Select target configuration
+      - name: Select only Nokia XG-040G-MD profile
         run: |
-          cp "configs/${SOC}.config" .config
+          set -euxo pipefail
+          cp configs/an7581.config .config
 
-      - name: Enable ONU CONFIG
-        run: |
+          # The shared AN7581 config enables many device profiles.
+          # Clear all selected device profiles, then enable only the MD UBI model.
+          sed -i -E '/^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$/d' .config
           cat >> .config <<'EOF'
+          CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y
+          CONFIG_TARGET_DEVICE_PACKAGES_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=""
           CONFIG_PACKAGE_airoha-pond=y
           CONFIG_PACKAGE_airoha-ponctl=y
           CONFIG_PACKAGE_airoha-pon-debug=y
@@ -111,17 +105,23 @@ jobs:
           CONFIG_PACKAGE_luci-app-pon-status=y
           EOF
 
-      - name: Generate config
+      - name: Generate and validate config
         run: |
+          set -euxo pipefail
           make defconfig
+          grep -q '^CONFIG_TARGET_airoha_an7581=y$' .config
+          grep -q '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y$' .config
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config)" -eq 1
           grep -q '^CONFIG_PACKAGE_airoha-en7581-clankernpu-nowifi=y$' .config
+          echo "Selected device profile:"
+          grep '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config
 
       - name: Download packages
         run: make download -j8
 
-      # Stage 1: build and validate only the ClankerNPU package.
-      # The full firmware build is blocked unless both NPU binaries and its APK exist.
-      - name: Stage 1 - Build ClankerNPU package only
+      # Stage 1 must finish before the full image build. Keep the RISC-V
+      # toolchain in PATH for both NPU compilation and the later firmware build.
+      - name: Stage 1 - Build and validate ClankerNPU only
         run: |
           set -euxo pipefail
           export PATH="/opt/xpack-riscv-none-elf-gcc-14.2.0-3/bin:${PATH}"
@@ -139,26 +139,31 @@ jobs:
           echo "ClankerNPU build validation passed:"
           ls -lh "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_APK}"
 
-      # Stage 2 runs only after Stage 1 succeeds, reusing the same build tree.
-      - name: Stage 2 - Compile complete firmware
+      # Stage 2 is deliberately sequential and reuses the validated build tree.
+      - name: Stage 2 - Compile XG-040G-MD firmware
         run: |
           set -euxo pipefail
           export PATH="/opt/xpack-riscv-none-elf-gcc-14.2.0-3/bin:${PATH}"
           make -j2 V=s
 
-      - name: Verify firmware images
+      - name: Verify XG-040G-MD firmware only
         run: |
           set -euxo pipefail
-          TARGET_DIR="bin/targets/airoha/${SOC}"
+          TARGET_DIR="bin/targets/airoha/an7581"
           test -d "${TARGET_DIR}"
+          MD_IMAGE="$(find "${TARGET_DIR}" -maxdepth 1 -type f -name '*nokia_xg-040g-md-ubi*sysupgrade.itb' -print -quit)"
+          test -n "${MD_IMAGE}"
+          echo "Verified sysupgrade image:"
+          ls -lh "${MD_IMAGE}"
+          echo "Target directory files:"
           find "${TARGET_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort
-          test -n "$(find "${TARGET_DIR}" -maxdepth 1 -type f \( -name '*.itb' -o -name '*.bin' \) -print -quit)"
 
-      - name: Upload firmware
+      - name: Upload XG-040G-MD firmware
         uses: actions/upload-artifact@v4
         with:
-          name: PonWrt-${{ inputs.soc || 'an7581' }}
+          name: PonWrt-XG-040G-MD-AN7581
           path: |
-            bin/targets/airoha/${{ inputs.soc || 'an7581' }}/
+            bin/targets/airoha/an7581/*nokia_xg-040g-md-ubi*
+            bin/targets/airoha/an7581/sha256sums
           if-no-files-found: error
           retention-days: 14
