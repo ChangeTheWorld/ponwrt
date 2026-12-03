@@ -350,6 +350,7 @@ define Device/nokia_xg-040g-md-common
     kmod-usb-ledtrig-usbport kmod-usb3 kmod-airoha-en7572 \
     kmod-airoha-xpon airoha-ponctl airoha-pond \
     airoha-en7581-clankernpu-nowifi \
+    tc-full kmod-sched-flower \
     $(AIROHA_USB_STORAGE_PACKAGES)
 endef
 
