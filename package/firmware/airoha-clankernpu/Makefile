@@ -1,7 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=airoha-clankernpu
-PKG_VERSION:=2026-09-29
+# APK version syntax does not accept the date's hyphen separators.
+PKG_VERSION:=2026.09.29
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
