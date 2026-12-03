@@ -69,17 +69,21 @@ jobs:
           RISCV_BIN="${RISCV_GCC_DIR}/bin"
           test -x "${RISCV_BIN}/riscv-none-elf-gcc"
 
-          # ClankerNPU expects the riscv64-unknown-elf-* prefix.
-          # xPack names the same bare-metal tools riscv-none-elf-*.
+          # ClankerNPU expects riscv64-unknown-elf-*; xPack ships
+          # the equivalent tools as riscv-none-elf-*.
+          # /opt is root-owned because extraction used sudo, so create
+          # aliases with sudo as well.
           for tool in gcc ld objcopy objdump size; do
             test -x "${RISCV_BIN}/riscv-none-elf-${tool}"
-            ln -sf "riscv-none-elf-${tool}" "${RISCV_BIN}/riscv64-unknown-elf-${tool}"
+            sudo ln -sf "riscv-none-elf-${tool}" "${RISCV_BIN}/riscv64-unknown-elf-${tool}"
           done
 
           echo "${RISCV_BIN}" >> "${GITHUB_PATH}"
           riscv64-unknown-elf-gcc --version
           riscv64-unknown-elf-ld --version
           riscv64-unknown-elf-objcopy --version
+          riscv64-unknown-elf-objdump --version
+          riscv64-unknown-elf-size --version
 
       - name: Update feeds
         run: |
