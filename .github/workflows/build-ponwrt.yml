@@ -13,7 +13,7 @@ on:
       - ".github/workflows/build-ponwrt.yml"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ponwrt-xg040g-md-${{ github.ref }}
@@ -26,13 +26,33 @@ jobs:
     timeout-minutes: 360
 
     env:
-      TZ: Asia/Shanghai\n      NPU_PREBUILT_DIR: ${{ github.workspace }}/prebuilt-npu
+      TZ: Asia/Shanghai
+      NPU_PREBUILT_DIR: ${{ github.workspace }}/prebuilt-npu
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Restore saved ClankerNPU binaries\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: |\n          set -euo pipefail\n          mkdir -p "${NPU_PREBUILT_DIR}"\n          if gh release view clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then\n            gh release download clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" \\\n              --pattern 'an7581_npu_*.bin' --pattern 'SHA256SUMS' \\\n              --dir "${NPU_PREBUILT_DIR}" || true\n          fi\n\n          if test -s "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin" && \\\n             test -s "${NPU_PREBUILT_DIR}/an7581_npu_data.bin" && \\\n             test -s "${NPU_PREBUILT_DIR}/SHA256SUMS" && \\\n             (cd "${NPU_PREBUILT_DIR}" && sha256sum -c SHA256SUMS); then\n            echo "NPU_CACHE_HIT=true" >> "${GITHUB_ENV}"\n            echo "Restored and verified saved ClankerNPU binaries."\n          else\n            rm -f "${NPU_PREBUILT_DIR}"/*\n            echo "NPU_CACHE_HIT=false" >> "${GITHUB_ENV}"\n            echo "No valid saved NPU binaries; the NPU build will run once."\n          fi\n\n      - name: Cleanup runner
+      - name: Restore saved ClankerNPU binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${NPU_PREBUILT_DIR}"
+          if gh release view clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release download clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" --pattern 'an7581_npu_*.bin' --pattern 'SHA256SUMS' --dir "${NPU_PREBUILT_DIR}" || true
+          fi
+
+          if test -s "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin" && test -s "${NPU_PREBUILT_DIR}/an7581_npu_data.bin" && test -s "${NPU_PREBUILT_DIR}/SHA256SUMS" && (cd "${NPU_PREBUILT_DIR}" && sha256sum -c SHA256SUMS); then
+            echo "NPU_CACHE_HIT=true" >> "${GITHUB_ENV}"
+            echo "Restored and verified saved ClankerNPU binaries."
+          else
+            rm -f "${NPU_PREBUILT_DIR}"/*
+            echo "NPU_CACHE_HIT=false" >> "${GITHUB_ENV}"
+            echo "No valid saved NPU binaries; the NPU build will run once."
+          fi
+
+      - name: Cleanup runner
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /opt/ghc
@@ -137,9 +157,32 @@ jobs:
           NPU_APK="$(find bin/packages -type f -name 'airoha-en7581-clankernpu-nowifi-*.apk' -print -quit)"
           test -n "${NPU_APK}"
           echo "ClankerNPU build validation passed:"
-          ls -lh "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_APK}"\n\n          mkdir -p "${NPU_PREBUILT_DIR}"\n          install -m 0644 "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin"\n          install -m 0644 "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_PREBUILT_DIR}/an7581_npu_data.bin"\n          (cd "${NPU_PREBUILT_DIR}" && sha256sum an7581_npu_rv32.bin an7581_npu_data.bin > SHA256SUMS)
+          ls -lh "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_APK}"
 
-      - name: Publish reusable ClankerNPU binaries\n        if: env.NPU_CACHE_HIT != 'true'\n        uses: softprops/action-gh-release@v2\n        with:\n          tag_name: clankernpu-prebuilt\n          name: ClankerNPU AN7581 NOWIFI prebuilt binaries\n          body: |\n            Prebuilt AN7581 NOWIFI NPU firmware binaries.\n            Source commit: 735529c10d5120e10f7e4a6ddf97fb384fce9903\n            SHA256SUMS is included for integrity verification.\n          files: |\n            prebuilt-npu/an7581_npu_rv32.bin\n            prebuilt-npu/an7581_npu_data.bin\n            prebuilt-npu/SHA256SUMS\n          overwrite_files: true\n          make_latest: false\n          token: ${{ secrets.GITHUB_TOKEN }}\n\n      # Stage 2 is deliberately sequential and reuses the validated build tree.
+          mkdir -p "${NPU_PREBUILT_DIR}"
+          install -m 0644 "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin"
+          install -m 0644 "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_PREBUILT_DIR}/an7581_npu_data.bin"
+          (cd "${NPU_PREBUILT_DIR}" && sha256sum an7581_npu_rv32.bin an7581_npu_data.bin > SHA256SUMS)
+
+      - name: Publish reusable ClankerNPU binaries
+        if: env.NPU_CACHE_HIT != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: clankernpu-prebuilt
+          name: ClankerNPU AN7581 NOWIFI prebuilt binaries
+          body: |
+            Prebuilt AN7581 NOWIFI NPU firmware binaries.
+            Source commit: 735529c10d5120e10f7e4a6ddf97fb384fce9903
+            SHA256SUMS is included for integrity verification.
+          files: |
+            prebuilt-npu/an7581_npu_rv32.bin
+            prebuilt-npu/an7581_npu_data.bin
+            prebuilt-npu/SHA256SUMS
+          overwrite_files: true
+          make_latest: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Stage 2 is deliberately sequential and reuses the validated build tree.
       - name: Stage 2 - Compile XG-040G-MD firmware
         run: |
           set -euxo pipefail
