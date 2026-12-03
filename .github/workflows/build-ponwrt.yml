@@ -79,6 +79,8 @@ jobs:
           done
 
           echo "${RISCV_BIN}" >> "${GITHUB_PATH}"
+          # GITHUB_PATH is applied only to subsequent steps; update this shell too.
+          export PATH="${RISCV_BIN}:${PATH}"
           riscv64-unknown-elf-gcc --version
           riscv64-unknown-elf-ld --version
           riscv64-unknown-elf-objcopy --version
