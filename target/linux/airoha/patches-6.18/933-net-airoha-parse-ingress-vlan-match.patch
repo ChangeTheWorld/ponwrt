@@ -1,0 +1,79 @@
+From: OpenAI <noreply@openai.com>
+Subject: [PATCH] net: airoha: parse and reject unsupported ingress VLAN matches
+
+Parse the outer VLAN flower key separately from egress VLAN actions.
+Accept only an exact 802.1Q VID match at the parser boundary and retain
+the VID in airoha_flow_data for the follow-up VLAN-aware L2 lookup work.
+
+Do not report such a rule as hardware-offloaded yet: the current Airoha
+L2 template lookup is keyed only by the source/destination MAC pair.
+Until the native L2B lookup key includes ingress VLAN, accepting a
+VLAN-specific rule would silently apply it across VLANs. Keep these
+rules in software and return a useful extack instead.
+
+Reject inner-CVLAN, VLAN-count, PCP/DEI, partial-VID, unsupported-TPID,
+and VLAN ethertype matches rather than silently ignoring them.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -425,3 +425,5 @@ struct airoha_flow_data {
+ 	struct ethhdr eth;
++	/* Ingress VLAN match; distinct from egress VLAN actions below. */
++	u16 vlan_in;
+ 
+ 	union {
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -7,2 +7,3 @@
+ #include <linux/ip.h>
++#include <linux/if_vlan.h>
+ #include <linux/ipv6.h>
+@@ -991,10 +991,47 @@
+ 		} else {
+ 			return -EOPNOTSUPP;
+ 		}
++
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++			struct flow_match_vlan match;
++
++			flow_rule_match_vlan(rule, &match);
++			if (match.key->vlan_tpid != htons(ETH_P_8021Q) ||
++			    match.mask->vlan_id != VLAN_VID_MASK ||
++			    match.mask->vlan_dei ||
++			    match.mask->vlan_priority ||
++			    (match.mask->vlan_tpid &&
++			     match.mask->vlan_tpid != htons(0xffff)) ||
++			    match.mask->vlan_eth_type) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "unsupported ingress VLAN match; only an exact 802.1Q VID is recognized");
++				return -EOPNOTSUPP;
++			}
++
++			data.vlan_in = match.key->vlan_id;
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "ingress VLAN match requires VLAN-aware Airoha L2 lookup; keeping the rule in software");
++			return -EOPNOTSUPP;
++		}
++
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
++		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "inner VLAN and VLAN-count matches are not supported by Airoha PPE");
++			return -EOPNOTSUPP;
++		}
+ 		break;
+ 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) ||
++		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
++		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS))
++			return -EOPNOTSUPP;
+ 		offload_type = PPE_PKT_TYPE_IPV4_HNAPT;
+ 		break;
+ 	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) ||
++		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
++		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS))
++			return -EOPNOTSUPP;
+ 		offload_type = PPE_PKT_TYPE_IPV6_ROUTE_5T;
+ 		break;
