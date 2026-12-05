@@ -60,7 +60,7 @@ inner VLAN matches and VLAN-count matches are not offloaded.
  #include <linux/ipv6.h>
 +#include <linux/if_bridge.h>
 +
-+@@ -27,8 +28,8 @@ static const struct rhashtable_params airoha_l2_flow_table_params = {
+@@ -27,8 +28,8 @@ static const struct rhashtable_params airoha_l2_flow_table_params = {
  	.head_offset = offsetof(struct airoha_flow_table_entry, l2_node),
 -	.key_offset = offsetof(struct airoha_flow_table_entry, data.bridge),
 -	.key_len = 2 * ETH_ALEN,
@@ -100,7 +100,7 @@ inner VLAN matches and VLAN-count matches are not offloaded.
 + * Return 1 for a single 802.1Q tag, 0 for an untagged packet and a
 + * negative error for unsupported or malformed VLAN headers.
 + */
-++static int airoha_ppe_skb_get_ingress_vid(struct sk_buff *skb, u16 *vid)
++static int airoha_ppe_skb_get_ingress_vid(struct sk_buff *skb, u16 *vid)
 +{
 +	struct vlan_ethhdr *veh;
 +	struct net_device *master;
