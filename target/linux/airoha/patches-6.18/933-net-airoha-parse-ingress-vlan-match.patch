@@ -17,7 +17,7 @@ and VLAN ethertype matches rather than silently ignoring them.
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -? struct airoha_flow_data
+@@ -443,6 +443,9 @@ struct airoha_flow_data
  struct airoha_flow_data {
  	struct ethhdr eth;
 @@
@@ -33,7 +33,7 @@ and VLAN ethertype matches rather than silently ignoring them.
  			__be16 proto;
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -? include
+@@ -7,6 +7,7 @@
  #include <linux/ip.h>
 +#include <linux/if_vlan.h>
  #include <linux/ipv6.h>
