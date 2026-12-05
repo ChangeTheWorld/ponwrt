@@ -105,6 +105,7 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +	if (is_vlan_dev(skb->dev)) {
 +		vlan_proto = vlan_dev_vlan_proto(skb->dev);
 +		if (vlan_proto != htons(ETH_P_8021Q) ||
++		    skb_vlan_tag_present(skb) ||
 +		    eth_type_vlan(skb->protocol)) {
 +			ret = -EOPNOTSUPP;
 +		} else {
