@@ -59,7 +59,6 @@ inner VLAN matches and VLAN-count matches are not offloaded.
  #include <linux/if_vlan.h>
  #include <linux/ipv6.h>
 +#include <linux/if_bridge.h>
-+
 @@ -27,8 +28,8 @@ static const struct rhashtable_params airoha_l2_flow_table_params = {
  	.head_offset = offsetof(struct airoha_flow_table_entry, l2_node),
 -	.key_offset = offsetof(struct airoha_flow_table_entry, data.bridge),
