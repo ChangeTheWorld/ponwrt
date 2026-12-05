@@ -61,7 +61,7 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
  	.automatic_shrinking = true,
  };
  
-@@ -234,10 +235,88 @@
+@@ -234,10 +235,90 @@
  static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
 -					    struct ethhdr *eh)
 +					    const struct ethhdr *eh)
@@ -153,7 +153,7 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +}
 +
  static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
-@@ -802,10 +881,12 @@
+@@ -802,10 +883,12 @@
  static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  					struct sk_buff *skb,
  					u32 hash, bool rx_wlan)
@@ -168,7 +168,7 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +	u16 vlan_id = 0;
 +	u32 index, state;
 +	int vlan_state;
-@@ -850,9 +931,22 @@
+@@ -850,9 +933,22 @@
  	if (commit_done)
  		goto unlock;
  
@@ -194,13 +194,13 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +	}
  	if (e)
  		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
-@@ -1038,4 +1132,2 @@
+@@ -1038,4 +1134,2 @@
  			data.vlan_in = match.key->vlan_id;
 -			NL_SET_ERR_MSG_MOD(f->common.extack,
 -					   "ingress VLAN match requires VLAN-aware Airoha L2 lookup; keeping the rule in software");
 -			return -EOPNOTSUPP;
 +			data.vlan_in_valid = 1;
-@@ -1150,4 +1242,8 @@
+@@ -1150,4 +1244,8 @@
  	e->cookie = f->cookie;
  	memcpy(&e->data, &hwe, sizeof(e->data));
 +	if (offload_type == PPE_PKT_TYPE_BRIDGE)
