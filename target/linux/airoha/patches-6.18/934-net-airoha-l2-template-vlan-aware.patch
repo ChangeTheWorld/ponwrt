@@ -54,7 +54,13 @@ inner VLAN matches and VLAN-count matches are not offloaded.
  
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -27,8 +27,8 @@ static const struct rhashtable_params airoha_l2_flow_table_params = {
+@@ -7,6 +7,7 @@
+ #include <linux/ip.h>
+ #include <linux/if_vlan.h>
+ #include <linux/ipv6.h>
++#include <linux/if_bridge.h>
++
++@@ -27,8 +28,8 @@ static const struct rhashtable_params airoha_l2_flow_table_params = {
  	.head_offset = offsetof(struct airoha_flow_table_entry, l2_node),
 -	.key_offset = offsetof(struct airoha_flow_table_entry, data.bridge),
 -	.key_len = 2 * ETH_ALEN,
@@ -94,108 +100,54 @@ inner VLAN matches and VLAN-count matches are not offloaded.
 + * Return 1 for a single 802.1Q tag, 0 for an untagged packet and a
 + * negative error for unsupported or malformed VLAN headers.
 + */
-+static int airoha_ppe_skb_get_ingress_vid(struct sk_buff *skb, u16 *vid)
+++static int airoha_ppe_skb_get_ingress_vid(struct sk_buff *skb, u16 *vid)
 +{
-+	struct vlan_hdr vhdr_buf, *vhdr;
-+	int offset;
++	struct vlan_ethhdr *veh;
++	struct net_device *master;
++	struct ethhdr *eh = eth_hdr(skb);
++	u16 proto;
++	int ret = 0;
 +
-+	if (skb_vlan_tag_present(skb)) {
-+		if (skb_vlan_tag_get_proto(skb) != htons(ETH_P_8021Q))
-+			return -EOPNOTSUPP;
-+
-+		*vid = skb_vlan_tag_get_id(skb);
-+		return 1;
++	rcu_read_lock();
++	if (is_vlan_dev(skb->dev)) {
++		proto = vlan_dev_vlan_proto(skb->dev);
++		if (proto != htons(ETH_P_8021Q)) {
++			ret = -EOPNOTSUPP;
++		} else {
++			*vid = vlan_dev_vlan_id(skb->dev);
++			ret = 1;
++		}
++	} else if (skb_vlan_tag_present(skb)) {
++		if (skb->vlan_proto != htons(ETH_P_8021Q)) {
++			ret = -EOPNOTSUPP;
++		} else {
++			*vid = skb_vlan_tag_get_id(skb);
++			ret = 1;
++		}
++	} else if (eth_type_vlan(eh->h_proto)) {
++		if (eh->h_proto != htons(ETH_P_8021Q)) {
++			ret = -EOPNOTSUPP;
++		} else if ((u8 *)eh + VLAN_ETH_HLEN >
++			   skb_tail_pointer(skb)) {
++			ret = -EINVAL;
++		} else {
++			veh = (struct vlan_ethhdr *)eh;
++			*vid = ntohs(veh->h_vlan_TCI) & VLAN_VID_MASK;
++			ret = 1;
++		}
++	} else {
++		master = netdev_master_upper_dev_get_rcu(skb->dev);
++		if (master && netif_is_bridge_master(master) &&
++		    netif_is_bridge_port(skb->dev) && br_vlan_enabled(master) &&
++		    !br_vlan_get_pvid_rcu(skb->dev, vid) && *vid &&
++		    !br_vlan_get_proto(master, &proto)) {
++			if (proto != ETH_P_8021Q)
++				ret = -EOPNOTSUPP;
++			else
++				ret = 1;
++		}
 +	}
++	rcu_read_unlock();
 +
-+	if (skb->protocol == htons(ETH_P_8021AD))
-+		return -EOPNOTSUPP;
-+	if (skb->protocol != htons(ETH_P_8021Q))
-+		return 0;
-+
-+	offset = skb_network_offset(skb);
-+	if (offset < 0)
-+		return -EINVAL;
-+
-+	vhdr = skb_header_pointer(skb, offset, sizeof(vhdr_buf), &vhdr_buf);
-+	if (!vhdr)
-+		return -EINVAL;
-+
-+	*vid = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
-+	return 1;
++	return ret;
 +}
-+
- static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
- 					struct airoha_foe_entry *hwe,
- 					struct net_device *dev, int type,
-@@ -1079,7 +1142,9 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
- 					struct sk_buff *skb,
- 					u32 hash, bool rx_wlan)
- {
-+	struct airoha_l2_flow_key key = {};
- 	struct airoha_flow_table_entry *e;
--	struct airoha_foe_bridge br = {};
- 	struct airoha_foe_entry *hwe;
- 	bool commit_done = false;
- 	struct hlist_node *n;
--	u32 index, state;
-+	u16 vlan_id = 0;
-+	u32 index, state;
-+	int vlan_state;
- 
- 	spin_lock_bh(&ppe_lock);
- 
-@@ -1110,10 +1173,27 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
- 	if (commit_done)
- 		goto unlock;
- 
- l2_lookup:
--	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
--	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
--				   airoha_l2_flow_table_params);
-+	vlan_state = airoha_ppe_skb_get_ingress_vid(skb, &vlan_id);
-+	if (vlan_state < 0)
-+		goto unlock;
-+
-+	airoha_ppe_foe_set_l2_flow_key(&key, eth_hdr(skb),
-+				       vlan_state, vlan_id);
-+	e = rhashtable_lookup_fast(&ppe->l2_flows, &key,
-+				   airoha_l2_flow_table_params);
-+
-+	/* Prefer an exact VID template, then preserve legacy MAC-only rules. */
-+	if (!e && vlan_state) {
-+		key.vlan_valid = 0;
-+		key.vlan_id = 0;
-+		e = rhashtable_lookup_fast(&ppe->l2_flows, &key,
-+					   airoha_l2_flow_table_params);
-+	}
- 	if (e)
- 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
- unlock:
-@@ -1038,10 +1101,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
- 			}
- 
- 			data.vlan_in = match.key->vlan_id;
--			NL_SET_ERR_MSG_MOD(f->common.extack,
--					   "ingress VLAN match requires VLAN-aware Airoha L2 lookup; keeping the rule in software");
--			return -EOPNOTSUPP;
-+			data.vlan_in_valid = 1;
- 		}
- 
- 		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
- 		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS)) {
- 			NL_SET_ERR_MSG_MOD(f->common.extack,
- 					   "inner VLAN and VLAN-count matches are not supported by Airoha PPE");
- 			return -EOPNOTSUPP;
- 		}
- 		break;
- 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
-@@ -1115,6 +1220,12 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
- 
- 	e->cookie = f->cookie;
- 	memcpy(&e->data, &hwe, sizeof(e->data));
-+	if (offload_type == PPE_PKT_TYPE_BRIDGE)
-+		airoha_ppe_foe_set_l2_flow_key(&e->l2_key, &data.eth,
-+					       data.vlan_in_valid,
-+					       data.vlan_in);
- 
- 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
