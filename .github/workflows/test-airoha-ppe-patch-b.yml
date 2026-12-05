@@ -1,0 +1,97 @@
+name: Airoha PPE Patch B Test
+
+on:
+  push:
+    branches:
+      - test/patch-b-vlan-aware
+    paths:
+      - "target/linux/airoha/patches-6.18/934-net-airoha-l2-template-vlan-aware.patch"
+      - ".github/workflows/test-airoha-ppe-patch-b.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airoha-ppe-patch-b-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kernel-and-npu-package:
+    name: Apply kernel patches and compile AN7581 target
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      TZ: Asia/Shanghai
+      NPU_PREBUILT_DIR: ${{ github.workspace }}/prebuilt-npu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build patch pkgconf python3 \
+            python3-pip python3-pyelftools rsync scons squashfs-tools subversion \
+            swig texinfo unzip wget zlib1g-dev zstd
+
+      - name: Restore and verify prebuilt ClankerNPU firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          mkdir -p "${NPU_PREBUILT_DIR}"
+          gh release download clankernpu-prebuilt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern 'an7581_npu_*.bin' \
+            --pattern 'SHA256SUMS' \
+            --pattern 'SOURCE_COMMIT' \
+            --dir "${NPU_PREBUILT_DIR}"
+          grep -qx '735529c10d5120e10f7e4a6ddf97fb384fce9903' "${NPU_PREBUILT_DIR}/SOURCE_COMMIT"
+          (cd "${NPU_PREBUILT_DIR}" && sha256sum -c SHA256SUMS)
+          test -s "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin"
+          test -s "${NPU_PREBUILT_DIR}/an7581_npu_data.bin"
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure AN7581 XG-040G-MD
+        run: |
+          set -euxo pipefail
+          cp configs/an7581.config .config
+          sed -i -E '/^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$/d' .config
+          cat >> .config <<'EOF'
+          CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y
+          CONFIG_TARGET_DEVICE_PACKAGES_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=""
+          CONFIG_PACKAGE_airoha-en7581-clankernpu-nowifi=y
+          EOF
+          make defconfig
+          grep -q '^CONFIG_TARGET_airoha_an7581=y$' .config
+          grep -q '^CONFIG_PACKAGE_airoha-en7581-clankernpu-nowifi=y$' .config
+
+      - name: Download source archives
+        run: make download -j8
+
+      - name: Install OpenWrt tools and target toolchain
+        run: make tools/install toolchain/install -j2 V=s
+
+      - name: Build NPU firmware package using Release binaries
+        run: |
+          set -euxo pipefail
+          make package/firmware/airoha-clankernpu/compile V=s
+          BUILD_DIR="$(find build_dir -type d -path '*/airoha-clankernpu-2026.09.29/build/AN7581_NOWIFI' -print -quit)"
+          test -n "${BUILD_DIR}"
+          cmp "${BUILD_DIR}/npu_rv32.bin" "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin"
+          cmp "${BUILD_DIR}/npu_data.bin" "${NPU_PREBUILT_DIR}/an7581_npu_data.bin"
+          find bin/packages -type f -name 'airoha-en7581-clankernpu-nowifi-*.apk' -print -quit | grep -q .
+
+      - name: Compile AN7581 kernel and target packages (no full firmware image)
+        run: make target/linux/compile -j2 V=s
