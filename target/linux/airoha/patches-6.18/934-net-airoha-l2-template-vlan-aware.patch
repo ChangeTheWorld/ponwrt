@@ -112,7 +112,7 @@ inner VLAN matches and VLAN-count matches are not offloaded.
 +	if (skb->protocol != htons(ETH_P_8021Q))
 +		return 0;
 +
-+	offset = skb_network_offset(skb) - VLAN_HLEN;
++	offset = skb_network_offset(skb);
 +	if (offset < 0)
 +		return -EINVAL;
 +
@@ -127,7 +127,7 @@ inner VLAN matches and VLAN-count matches are not offloaded.
  static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
  					struct airoha_foe_entry *hwe,
  					struct net_device *dev, int type,
-@@ -754,7 +815,9 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1079,7 +1142,9 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  					struct sk_buff *skb,
  					u32 hash, bool rx_wlan)
  {
@@ -144,13 +144,11 @@ inner VLAN matches and VLAN-count matches are not offloaded.
  
  	spin_lock_bh(&ppe_lock);
  
-@@ -792,10 +855,27 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1110,10 +1173,27 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  	if (commit_done)
  		goto unlock;
  
--	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
--	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
--				   airoha_l2_flow_table_params);
++l2_lookup:
 +	vlan_state = airoha_ppe_skb_get_ingress_vid(skb, &vlan_id);
 +	if (vlan_state < 0)
 +		goto unlock;
@@ -170,37 +168,22 @@ inner VLAN matches and VLAN-count matches are not offloaded.
  	if (e)
  		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
  unlock:
-@@ -990,6 +1070,31 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
- 		} else {
+@@ -1038,10 +1101,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 			}
+ 
+ 			data.vlan_in = match.key->vlan_id;
+-			NL_SET_ERR_MSG_MOD(f->common.extack,
+-					   "ingress VLAN match requires VLAN-aware Airoha L2 lookup; keeping the rule in software");
+-			return -EOPNOTSUPP;
++			data.vlan_in_valid = 1;
+ 		}
+ 
+ 		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
+ 		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "inner VLAN and VLAN-count matches are not supported by Airoha PPE");
  			return -EOPNOTSUPP;
  		}
-+
-+		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
-+			struct flow_match_vlan match;
-+
-+			flow_rule_match_vlan(rule, &match);
-+			if (match.key->vlan_tpid != htons(ETH_P_8021Q) ||
-+			    match.mask->vlan_id != VLAN_VID_MASK ||
-+			    match.mask->vlan_dei ||
-+			    match.mask->vlan_priority ||
-+			    (match.mask->vlan_tpid &&
-+			     match.mask->vlan_tpid != htons(0xffff)) ||
-+			    match.mask->vlan_eth_type) {
-+				NL_SET_ERR_MSG_MOD(f->common.extack,
-+						   "unsupported ingress VLAN match; only an exact 802.1Q VID is supported");
-+				return -EOPNOTSUPP;
-+			}
-+
-+			data.vlan_in = match.key->vlan_id;
-+			data.vlan_in_valid = 1;
-+		}
-+
-+		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
-+		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS)) {
-+			NL_SET_ERR_MSG_MOD(f->common.extack,
-+					   "inner VLAN and VLAN-count matches are not supported by Airoha PPE");
-+			return -EOPNOTSUPP;
-+		}
  		break;
  	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
 @@ -1115,6 +1220,12 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
