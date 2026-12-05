@@ -197,13 +197,13 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +	}
  	if (e)
  		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
-@@ -1038,4 +1137,2 @@
+@@ -1054,4 +1153,2 @@
  			data.vlan_in = match.key->vlan_id;
 -			NL_SET_ERR_MSG_MOD(f->common.extack,
 -					   "ingress VLAN match requires VLAN-aware Airoha L2 lookup; keeping the rule in software");
 -			return -EOPNOTSUPP;
 +			data.vlan_in_valid = 1;
-@@ -1150,4 +1247,8 @@
+@@ -1215,4 +1312,8 @@
  	e->cookie = f->cookie;
  	memcpy(&e->data, &hwe, sizeof(e->data));
 +	if (offload_type == PPE_PKT_TYPE_BRIDGE)
