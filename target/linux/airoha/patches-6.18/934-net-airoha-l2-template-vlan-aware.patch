@@ -148,7 +148,10 @@ inner VLAN matches and VLAN-count matches are not offloaded.
  	if (commit_done)
  		goto unlock;
  
-+l2_lookup:
+ l2_lookup:
+-	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+-	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+-				   airoha_l2_flow_table_params);
 +	vlan_state = airoha_ppe_skb_get_ingress_vid(skb, &vlan_id);
 +	if (vlan_state < 0)
 +		goto unlock;
