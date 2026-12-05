@@ -1,0 +1,215 @@
+From: OpenAI <noreply@openai.com>
+Subject: [PATCH] net: airoha: make L2 templates ingress-VLAN aware
+
+Keep the native AN7581 L2B hardware entry layout unchanged. Add a
+separate software rhashtable key containing the destination/source MAC
+pair and an optional exact ingress 802.1Q VID.
+
+VLAN-specific templates are looked up before the legacy wildcard
+(MAC-only) template. Rules without an ingress VLAN match therefore
+retain their previous behavior and match any ingress VLAN. Learned
+packets use the same key construction and lookup order, preventing a
+template for one VID from being reused for another VID.
+
+Only a single outer 802.1Q tag is supported. Unsupported outer TPIDs,
+inner VLAN matches and VLAN-count matches are not offloaded.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -426,6 +426,7 @@ struct airoha_flow_data {
+ 	struct ethhdr eth;
+ 
+ 	/* Ingress VLAN match; distinct from egress VLAN actions below. */
+ 	u16 vlan_in;
++	u8 vlan_in_valid;
+ 
+ 	union {
+ 		struct {
+@@ -457,6 +458,18 @@ struct airoha_flow_data {
+ 	} pppoe;
+ };
+ 
++/* Software-only L2 template key; never used as a hardware FOE layout. */
++struct airoha_l2_flow_key {
++	u32 dest_mac_hi;
++	u16 src_mac_hi;
++	u16 dest_mac_lo;
++	u32 src_mac_lo;
++	u16 vlan_id;
++	u8 vlan_valid;
++	u8 reserved;
++};
++
+ enum airoha_flow_entry_type {
+ 	FLOW_TYPE_L4,
+ 	FLOW_TYPE_L2,
+@@ -472,6 +485,7 @@ struct airoha_flow_table_entry {
+ 		};
+ 	};
+ 
++	struct airoha_l2_flow_key l2_key;
+ 	struct hlist_node l2_subflow_node; /* PPE L2 subflow entry */
+ 	u32 hash;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -27,8 +27,8 @@ static const struct rhashtable_params airoha_l2_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, l2_node),
+-	.key_offset = offsetof(struct airoha_flow_table_entry, data.bridge),
+-	.key_len = 2 * ETH_ALEN,
++	.key_offset = offsetof(struct airoha_flow_table_entry, l2_key),
++	.key_len = sizeof(struct airoha_l2_flow_key),
+ 	.automatic_shrinking = true,
+ };
+ 
+@@ -231,14 +231,75 @@ static int airoha_get_dsa_port(struct net_device **dev)
+ }
+ 
+ static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
+-					    struct ethhdr *eh)
++					    const struct ethhdr *eh)
+ {
+ 	br->dest_mac_hi = get_unaligned_be32(eh->h_dest);
+ 	br->dest_mac_lo = get_unaligned_be16(eh->h_dest + 4);
+ 	br->src_mac_hi = get_unaligned_be16(eh->h_source);
+ 	br->src_mac_lo = get_unaligned_be32(eh->h_source + 2);
+ }
+ 
++static void
++airoha_ppe_foe_set_l2_flow_key(struct airoha_l2_flow_key *key,
++			       const struct ethhdr *eh, bool vlan_valid,
++			       u16 vlan_id)
++{
++	struct airoha_foe_bridge br = {};
++
++	memset(key, 0, sizeof(*key));
++	airoha_ppe_foe_set_bridge_addrs(&br, eh);
++	memcpy(key, &br, 2 * ETH_ALEN);
++	key->vlan_id = vlan_id;
++	key->vlan_valid = vlan_valid;
++}
++
++/*
++ * Return 1 for a single 802.1Q tag, 0 for an untagged packet and a
++ * negative error for unsupported or malformed VLAN headers.
++ */
++static int airoha_ppe_skb_get_ingress_vid(struct sk_buff *skb, u16 *vid)
++{
++	struct vlan_hdr vhdr_buf, *vhdr;
++	int offset;
++
++	if (skb_vlan_tag_present(skb)) {
++		if (skb_vlan_tag_get_proto(skb) != htons(ETH_P_8021Q))
++			return -EOPNOTSUPP;
++
++		*vid = skb_vlan_tag_get_id(skb);
++		return 1;
++	}
++
++	if (skb->protocol == htons(ETH_P_8021AD))
++		return -EOPNOTSUPP;
++	if (skb->protocol != htons(ETH_P_8021Q))
++		return 0;
++
++	offset = skb_network_offset(skb) - VLAN_HLEN;
++	if (offset < 0)
++		return -EINVAL;
++
++	vhdr = skb_header_pointer(skb, offset, sizeof(vhdr_buf), &vhdr_buf);
++	if (!vhdr)
++		return -EINVAL;
++
++	*vid = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
++	return 1;
++}
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *dev, int type,
+@@ -754,7 +815,9 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 hash, bool rx_wlan)
+ {
++	struct airoha_l2_flow_key key = {};
+ 	struct airoha_flow_table_entry *e;
+-	struct airoha_foe_bridge br = {};
+ 	struct airoha_foe_entry *hwe;
+ 	bool commit_done = false;
+ 	struct hlist_node *n;
+-	u32 index, state;
++	u16 vlan_id = 0;
++	u32 index, state;
++	int vlan_state;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+@@ -792,10 +855,27 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	if (commit_done)
+ 		goto unlock;
+ 
+-	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+-	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+-				   airoha_l2_flow_table_params);
++	vlan_state = airoha_ppe_skb_get_ingress_vid(skb, &vlan_id);
++	if (vlan_state < 0)
++		goto unlock;
++
++	airoha_ppe_foe_set_l2_flow_key(&key, eth_hdr(skb),
++				       vlan_state, vlan_id);
++	e = rhashtable_lookup_fast(&ppe->l2_flows, &key,
++				   airoha_l2_flow_table_params);
++
++	/* Prefer an exact VID template, then preserve legacy MAC-only rules. */
++	if (!e && vlan_state) {
++		key.vlan_valid = 0;
++		key.vlan_id = 0;
++		e = rhashtable_lookup_fast(&ppe->l2_flows, &key,
++					   airoha_l2_flow_table_params);
++	}
+ 	if (e)
+ 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
+ unlock:
+@@ -990,6 +1070,31 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		} else {
+ 			return -EOPNOTSUPP;
+ 		}
++
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++			struct flow_match_vlan match;
++
++			flow_rule_match_vlan(rule, &match);
++			if (match.key->vlan_tpid != htons(ETH_P_8021Q) ||
++			    match.mask->vlan_id != VLAN_VID_MASK ||
++			    match.mask->vlan_dei ||
++			    match.mask->vlan_priority ||
++			    (match.mask->vlan_tpid &&
++			     match.mask->vlan_tpid != htons(0xffff)) ||
++			    match.mask->vlan_eth_type) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "unsupported ingress VLAN match; only an exact 802.1Q VID is supported");
++				return -EOPNOTSUPP;
++			}
++
++			data.vlan_in = match.key->vlan_id;
++			data.vlan_in_valid = 1;
++		}
++
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
++		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "inner VLAN and VLAN-count matches are not supported by Airoha PPE");
++			return -EOPNOTSUPP;
++		}
+ 		break;
+ 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
+@@ -1115,6 +1220,12 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 	e->cookie = f->cookie;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
++	if (offload_type == PPE_PKT_TYPE_BRIDGE)
++		airoha_ppe_foe_set_l2_flow_key(&e->l2_key, &data.eth,
++					       data.vlan_in_valid,
++					       data.vlan_in);
+ 
+ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
