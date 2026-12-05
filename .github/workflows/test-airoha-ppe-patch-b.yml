@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: airoha-ppe-patch-b-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   kernel-and-npu-package:
