@@ -97,13 +97,14 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +	struct vlan_ethhdr *veh;
 +	struct net_device *master;
 +	struct ethhdr *eh = eth_hdr(skb);
-+	u16 proto;
++	__be16 vlan_proto;
++	u16 bridge_proto;
 +	int ret = 0;
 +
 +	rcu_read_lock();
 +	if (is_vlan_dev(skb->dev)) {
-+		proto = vlan_dev_vlan_proto(skb->dev);
-+		if (proto != htons(ETH_P_8021Q) ||
++		vlan_proto = vlan_dev_vlan_proto(skb->dev);
++		if (vlan_proto != htons(ETH_P_8021Q) ||
 +		    eth_type_vlan(skb->protocol)) {
 +			ret = -EOPNOTSUPP;
 +		} else {
@@ -138,8 +139,8 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +		if (master && netif_is_bridge_master(master) &&
 +		    netif_is_bridge_port(skb->dev) && br_vlan_enabled(master) &&
 +		    !br_vlan_get_pvid_rcu(skb->dev, vid) && *vid &&
-+		    !br_vlan_get_proto(master, &proto)) {
-+			if (proto != ETH_P_8021Q)
++		    !br_vlan_get_proto(master, &bridge_proto)) {
++			if (bridge_proto != ETH_P_8021Q)
 +				ret = -EOPNOTSUPP;
 +			else
 +				ret = 1;
