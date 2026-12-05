@@ -81,7 +81,10 @@ a tagged packet. Reject stacked VLANs and unsupported TPIDs.
 +
 +	memset(key, 0, sizeof(*key));
 +	airoha_ppe_foe_set_bridge_addrs(&br, eh);
-+	memcpy(key, &br, 2 * ETH_ALEN);
++	key->dest_mac_hi = br.dest_mac_hi;
++ 	key->dest_mac_lo = br.dest_mac_lo;
++ 	key->src_mac_hi = br.src_mac_hi;
++ 	key->src_mac_lo = br.src_mac_lo;
 +	key->vlan_id = vlan_id;
 +	key->vlan_valid = vlan_valid;
 +}
