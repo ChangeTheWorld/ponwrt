@@ -17,13 +17,12 @@ and VLAN ethertype matches rather than silently ignoring them.
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -443,3 +443,6 @@ struct airoha_flow_data
- 	__be16 src_port;
- 	__be16 dst_port;
- 
+@@ -425,6 +425,9 @@ struct airoha_flow_data {
+ 	struct ethhdr eth;
 +	/* Ingress VLAN match; distinct from egress VLAN actions below. */
 +	u16 vlan_in;
-+
+ 
+ 	union {
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
 @@ -7,2 +7,3 @@
