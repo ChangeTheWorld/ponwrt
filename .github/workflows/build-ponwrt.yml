@@ -2,6 +2,11 @@ name: PonWrt XG-040G-MD Build
 
 on:
   workflow_dispatch:
+    inputs:
+      full_build:
+        description: "Also run the full XG-040G-MD firmware build (slow)"
+        type: boolean
+        default: false
   push:
     branches:
       - an7581-clankernpu-foe
@@ -20,8 +25,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  patch-check:
+    name: Kernel patch merge check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    env:
+      TZ: Asia/Shanghai
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison gawk gettext git \
+            libncurses-dev libssl-dev zlib1g-dev python3 rsync unzip wget curl \
+            file xsltproc
+
+      - name: Prepare kernel source and apply all patches
+        run: |
+          set -euxo pipefail
+          cp configs/an7581.config .config
+          make defconfig
+          # Downloads the kernel tarball, applies generic and airoha patches
+          # in OpenWrt order, and stops on the first patch that does not merge.
+          make target/linux/prepare V=s -j2
+
+      - name: Verify patches merged cleanly
+        run: |
+          set -euo pipefail
+          KDIR="$(find build_dir -maxdepth 6 -type d -path '*/linux-6.18.*' -name 'linux-6.18.*' -print -quit)"
+          test -n "${KDIR}"
+          echo "Kernel tree: ${KDIR}"
+          if find "${KDIR}" -name '*.rej' | grep -q .; then
+            echo "Reject files left behind:"; find "${KDIR}" -name '*.rej'; exit 1
+          fi
+          grep -q 'static bool airoha_ppe_flow_stats_available(struct airoha_ppe \*ppe);' \
+            "${KDIR}/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c"
+          echo "Patch merge check passed."
+
   build:
     name: Build Nokia XG-040G-MD (AN7581)
+    needs: patch-check
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_build }}
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
