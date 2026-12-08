@@ -7,6 +7,12 @@
 #include "an7581.dtsi"
 #include "an758x-nokia_xg-040g-common.dtsi"
 
+/* AN7581 ClankerNPU NOWIFI firmware: PPE/HWNAT + tunnel offload. */
+&npu {
+	firmware-name = "airoha/an7581_npu_rv32.bin",
+			"airoha/an7581_npu_data.bin";
+};
+
 / {
 	aliases {
 		pon-calibration = &pon_calibration_storage;

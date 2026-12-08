@@ -1,0 +1,22 @@
+Subject: [PATCH] net: airoha: forward-declare PPE flow stats helper in debugfs
+
+airoha_ppe_flow_stats_available() is defined further down in
+airoha_ppe_debugfs.c, but it is already called from
+airoha_ppe_debugfs_foe_show(). Building with CONFIG_DEBUG_FS=y (which
+the AN7581 profile enables) fails with an implicit declaration error
+and a conflicting-types error on the later definition.
+
+Add a forward declaration before first use. No functional change.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -37,6 +37,8 @@
+ 		seq_printf(m, ":%d", *dest_port);
+ }
+ 
++static bool airoha_ppe_flow_stats_available(struct airoha_ppe *ppe);
++
+ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 				       bool bind)
+ {

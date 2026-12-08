@@ -1,31 +1,34 @@
-name: PonWrt Build
+name: PonWrt XG-040G-MD Build
 
 on:
   workflow_dispatch:
     inputs:
-      soc:
-        description: "Target SoC"
-        type: choice
-        required: true
-        default: an7581
-        options:
-          - an7581
-          - an7583
-
+      full_build:
+        description: "Also run the full XG-040G-MD firmware build (slow)"
+        type: boolean
+        default: false
   push:
     branches:
-      - master
+      - an7581-clankernpu-foe
     paths:
-      - "configs/**"
+      - "configs/an7581.config"
       - "feeds.conf.default"
-      - ".github/workflows/**"
+      - "package/firmware/airoha-clankernpu/**"
+      - "target/linux/airoha/**"
+      - ".github/workflows/build-ponwrt.yml"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: ponwrt-xg040g-md-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
+  patch-check:
+    name: Kernel patch merge check
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
 
     env:
       TZ: Asia/Shanghai
@@ -33,6 +36,70 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison gawk gettext git \
+            libncurses-dev libssl-dev zlib1g-dev python3 rsync unzip wget curl \
+            file xsltproc
+
+      - name: Prepare kernel source and apply all patches
+        run: |
+          set -euxo pipefail
+          cp configs/an7581.config .config
+          make defconfig
+          # Downloads the kernel tarball, applies generic and airoha patches
+          # in OpenWrt order, and stops on the first patch that does not merge.
+          make target/linux/prepare V=s -j2
+
+      - name: Verify patches merged cleanly
+        run: |
+          set -euo pipefail
+          KDIR="$(find build_dir -maxdepth 6 -type d -path '*/linux-6.18.*' -name 'linux-6.18.*' -print -quit)"
+          test -n "${KDIR}"
+          echo "Kernel tree: ${KDIR}"
+          if find "${KDIR}" -name '*.rej' | grep -q .; then
+            echo "Reject files left behind:"; find "${KDIR}" -name '*.rej'; exit 1
+          fi
+          grep -q 'static bool airoha_ppe_flow_stats_available(struct airoha_ppe \*ppe);' \
+            "${KDIR}/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c"
+          echo "Patch merge check passed."
+
+  build:
+    name: Build Nokia XG-040G-MD (AN7581)
+    needs: patch-check
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_build }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    env:
+      TZ: Asia/Shanghai
+      NPU_PREBUILT_DIR: ${{ github.workspace }}/prebuilt-npu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore saved ClankerNPU binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${NPU_PREBUILT_DIR}"
+          if gh release view clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release download clankernpu-prebuilt --repo "${GITHUB_REPOSITORY}" --pattern 'an7581_npu_*.bin' --pattern 'SHA256SUMS' --pattern 'SOURCE_COMMIT' --dir "${NPU_PREBUILT_DIR}" || true
+          fi
+
+          if test -s "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin" && test -s "${NPU_PREBUILT_DIR}/an7581_npu_data.bin" && test -s "${NPU_PREBUILT_DIR}/SHA256SUMS" && test -s "${NPU_PREBUILT_DIR}/SOURCE_COMMIT" && grep -qx '735529c10d5120e10f7e4a6ddf97fb384fce9903' "${NPU_PREBUILT_DIR}/SOURCE_COMMIT" && (cd "${NPU_PREBUILT_DIR}" && sha256sum -c SHA256SUMS); then
+            echo "NPU_CACHE_HIT=true" >> "${GITHUB_ENV}"
+            echo "Restored and verified saved ClankerNPU binaries."
+          else
+            rm -f "${NPU_PREBUILT_DIR}"/*
+            echo "NPU_CACHE_HIT=false" >> "${GITHUB_ENV}"
+            echo "No valid saved NPU binaries; the NPU build will run once."
+          fi
 
       - name: Cleanup runner
         run: |
@@ -55,22 +122,52 @@ jobs:
             python3-pyelftools rsync scons squashfs-tools subversion \
             swig texinfo unzip wget zlib1g-dev zstd
 
-      - name: Update feeds
+      - name: Install RISC-V GCC 14.2.0
+        if: env.NPU_CACHE_HIT != 'true'
         run: |
-          ./scripts/feeds update -a
+          set -euxo pipefail
+          RISCV_GCC_VERSION="14.2.0-3"
+          RISCV_GCC_ARCHIVE="xpack-riscv-none-elf-gcc-${RISCV_GCC_VERSION}-linux-x64.tar.gz"
+          RISCV_GCC_URL="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${RISCV_GCC_VERSION}/${RISCV_GCC_ARCHIVE}"
+
+          curl -fL --retry 3 "${RISCV_GCC_URL}" -o "/tmp/${RISCV_GCC_ARCHIVE}"
+          sudo tar -xzf "/tmp/${RISCV_GCC_ARCHIVE}" -C /opt
+          rm -f "/tmp/${RISCV_GCC_ARCHIVE}"
+
+          RISCV_GCC_DIR="/opt/xpack-riscv-none-elf-gcc-${RISCV_GCC_VERSION}"
+          RISCV_BIN="${RISCV_GCC_DIR}/bin"
+          test -x "${RISCV_BIN}/riscv-none-elf-gcc"
+
+          for tool in gcc ld objcopy objdump size; do
+            test -x "${RISCV_BIN}/riscv-none-elf-${tool}"
+            sudo ln -sf "riscv-none-elf-${tool}" "${RISCV_BIN}/riscv64-unknown-elf-${tool}"
+          done
+
+          echo "${RISCV_BIN}" >> "${GITHUB_PATH}"
+          export PATH="${RISCV_BIN}:${PATH}"
+          riscv64-unknown-elf-gcc --version
+          riscv64-unknown-elf-ld --version
+          riscv64-unknown-elf-objcopy --version
+          riscv64-unknown-elf-objdump --version
+          riscv64-unknown-elf-size --version
+
+      - name: Update feeds
+        run: ./scripts/feeds update -a
 
       - name: Install feeds
-        run: |
-          ./scripts/feeds install -a
+        run: ./scripts/feeds install -a
 
-      - name: Select target configuration
+      - name: Select only Nokia XG-040G-MD profile
         run: |
-          SOC="${{ inputs.soc || 'an7581' }}"
-          cp "configs/${SOC}.config" .config
+          set -euxo pipefail
+          cp configs/an7581.config .config
 
-      - name: Enable ONU CONFIG
-        run: |
+          # The shared AN7581 config enables many device profiles.
+          # Clear all selected device profiles, then enable only the MD UBI model.
+          sed -i -E '/^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$/d' .config
           cat >> .config <<'EOF'
+          CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y
+          CONFIG_TARGET_DEVICE_PACKAGES_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=""
           CONFIG_PACKAGE_airoha-pond=y
           CONFIG_PACKAGE_airoha-ponctl=y
           CONFIG_PACKAGE_airoha-pon-debug=y
@@ -78,23 +175,90 @@ jobs:
           CONFIG_PACKAGE_luci-app-pon-status=y
           EOF
 
-      - name: Generate config
+      - name: Generate and validate config
         run: |
+          set -euxo pipefail
           make defconfig
+          grep -q '^CONFIG_TARGET_airoha_an7581=y$' .config
+          grep -q '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y$' .config
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config)" -eq 1
+          grep -q '^CONFIG_PACKAGE_airoha-en7581-clankernpu-nowifi=y$' .config
+          echo "Selected device profile:"
+          grep '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config
 
       - name: Download packages
-        run: |
-          make download -j8
+        run: make download -j8
 
-      - name: Compile
+      # Stage 1 must finish before the full image build. Keep the RISC-V
+      # toolchain in PATH for both NPU compilation and the later firmware build.
+      - name: Stage 1 - Build and validate ClankerNPU only
         run: |
+          set -euxo pipefail
+          export PATH="/opt/xpack-riscv-none-elf-gcc-14.2.0-3/bin:${PATH}"
+
+          make tools/install toolchain/install -j2 V=s
+          make package/firmware/airoha-clankernpu/compile V=s
+
+          NPU_BUILD_DIR="$(find build_dir -type d -path '*/airoha-clankernpu-2026.09.29/build/AN7581_NOWIFI' -print -quit)"
+          test -n "${NPU_BUILD_DIR}"
+          test -s "${NPU_BUILD_DIR}/npu_rv32.bin"
+          test -s "${NPU_BUILD_DIR}/npu_data.bin"
+
+          NPU_APK="$(find bin/packages -type f -name 'airoha-en7581-clankernpu-nowifi-*.apk' -print -quit)"
+          test -n "${NPU_APK}"
+          echo "ClankerNPU build validation passed:"
+          ls -lh "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_APK}"
+
+          mkdir -p "${NPU_PREBUILT_DIR}"
+          install -m 0644 "${NPU_BUILD_DIR}/npu_rv32.bin" "${NPU_PREBUILT_DIR}/an7581_npu_rv32.bin"
+          install -m 0644 "${NPU_BUILD_DIR}/npu_data.bin" "${NPU_PREBUILT_DIR}/an7581_npu_data.bin"
+          printf '%s\n' '735529c10d5120e10f7e4a6ddf97fb384fce9903' > "${NPU_PREBUILT_DIR}/SOURCE_COMMIT"
+          (cd "${NPU_PREBUILT_DIR}" && sha256sum an7581_npu_rv32.bin an7581_npu_data.bin > SHA256SUMS)
+
+      - name: Publish reusable ClankerNPU binaries
+        if: env.NPU_CACHE_HIT != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: clankernpu-prebuilt
+          name: ClankerNPU AN7581 NOWIFI prebuilt binaries
+          body: |
+            Prebuilt AN7581 NOWIFI NPU firmware binaries.
+            Source commit: 735529c10d5120e10f7e4a6ddf97fb384fce9903
+            SHA256SUMS is included for integrity verification.
+          files: |
+            prebuilt-npu/an7581_npu_rv32.bin
+            prebuilt-npu/an7581_npu_data.bin
+            prebuilt-npu/SHA256SUMS
+            prebuilt-npu/SOURCE_COMMIT
+          overwrite_files: true
+          make_latest: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Stage 2 is deliberately sequential and reuses the validated build tree.
+      - name: Stage 2 - Compile XG-040G-MD firmware
+        run: |
+          set -euxo pipefail
+          export PATH="/opt/xpack-riscv-none-elf-gcc-14.2.0-3/bin:${PATH}"
           make -j2 V=s
 
-      - name: Upload firmware
+      - name: Verify XG-040G-MD firmware only
+        run: |
+          set -euxo pipefail
+          TARGET_DIR="bin/targets/airoha/an7581"
+          test -d "${TARGET_DIR}"
+          MD_IMAGE="$(find "${TARGET_DIR}" -maxdepth 1 -type f -name '*nokia_xg-040g-md-ubi*sysupgrade.itb' -print -quit)"
+          test -n "${MD_IMAGE}"
+          echo "Verified sysupgrade image:"
+          ls -lh "${MD_IMAGE}"
+          echo "Target directory files:"
+          find "${TARGET_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Upload XG-040G-MD firmware
         uses: actions/upload-artifact@v4
         with:
-          name: PonWrt-${{ inputs.soc || 'an7581' }}
+          name: PonWrt-XG-040G-MD-AN7581
           path: |
-            bin/targets/airoha/${{ inputs.soc || 'an7581' }}/
+            bin/targets/airoha/an7581/*nokia_xg-040g-md-ubi*
+            bin/targets/airoha/an7581/sha256sums
           if-no-files-found: error
           retention-days: 14
