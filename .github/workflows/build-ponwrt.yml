@@ -2,6 +2,15 @@ name: PonWrt XG-040G-MD Build
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - an7581-clankernpu-foe
+    paths:
+      - "configs/an7581.config"
+      - "feeds.conf.default"
+      - "package/firmware/airoha-clankernpu/**"
+      - "target/linux/airoha/**"
+      - ".github/workflows/build-ponwrt.yml"
 
 permissions:
   contents: write
